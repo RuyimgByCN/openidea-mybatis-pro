@@ -1,6 +1,6 @@
 [package]
 name = "openidea-mybatis-pro"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 description = "Full MyBatisCodeHelperPro suite for OpenIDEA: Mapper↔XML navigation & refactoring, method-name-to-SQL completion & generation, OGNL & dynamic SQL evaluation, CRUD & incremental code generation, Java→DDL, SQL→ResultMap/Code, JOIN builder, TestCase & Mock data generation, MyBatis SQL Log → executable SQL, inspections, MCP tools, AI Skill/Prompts, and optional pure-Java SQL capture agent."
 license = "Apache-2.0"

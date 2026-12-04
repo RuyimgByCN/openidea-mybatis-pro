@@ -461,7 +461,7 @@ fn is_secret_param_key(key: &str) -> bool {
         || lower.contains("token")
 }
 
-fn find_param_value_end(s: &str, val_start: usize) -> usize {
+fn find_param_value_end(s: &str, val_start: usize, open_delim: char) -> usize {
     let bytes = s.as_bytes();
     let mut i = val_start;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
@@ -508,8 +508,20 @@ fn find_param_value_end(s: &str, val_start: usize) -> usize {
         }
         return bytes.len();
     }
+    // Match stop delimiters to the syntax introduced by `open_delim`.
     s[i..]
-        .find(|c: char| matches!(c, '&' | ';' | '#' | ')') || c.is_ascii_whitespace())
+        .find(|c: char| {
+            if c.is_ascii_whitespace() || c == '#' {
+                return true;
+            }
+            match open_delim {
+                '?' | '&' => c == '&',
+                ';' | ':' => c == ';',
+                '(' => c == ')',
+                ',' | '/' => matches!(c, ',' | '&' | ';'),
+                _ => matches!(c, '&' | ';'),
+            }
+        })
         .map_or(s.len(), |rel| i + rel)
 }
 
@@ -569,14 +581,16 @@ pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
         }
     }
 
-    // 3. Key-value credential parameters after `?`, `&`, `;`, `:`, `(`, or `#`.
+    // 3. Key-value credential parameters after `?`, `&`, `;`, `:`, `(`, `#`, `,`, or `/`.
     let mut scan_from = 0usize;
     while scan_from < out.len() {
-        let Some(delim_rel) = out[scan_from..].find(['?', '&', ';', ':', '(', '#']) else {
+        let Some(delim_rel) = out[scan_from..].find(['?', '&', ';', ':', '(', '#', ',', '/']) else {
             break;
         };
+        let delim_pos = scan_from + delim_rel;
+        let open_delim = out[delim_pos..].chars().next().unwrap_or(';');
         let bytes = out.as_bytes();
-        let after_delim = scan_from + delim_rel + 1;
+        let after_delim = delim_pos + 1;
         let mut key_start = after_delim;
         while key_start < bytes.len() && matches!(bytes[key_start], b' ' | b'\t') {
             key_start += 1;
@@ -601,7 +615,7 @@ pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
                         .bytes()
                         .take_while(|&b| matches!(b, b' ' | b'\t'))
                         .count();
-                let val_end = find_param_value_end(&out, val_start);
+                let val_end = find_param_value_end(&out, val_start, open_delim);
                 if replace_start < val_end && &out[replace_start..val_end] != "***" {
                     out.replace_range(replace_start..val_end, "***");
                     redacted = true;

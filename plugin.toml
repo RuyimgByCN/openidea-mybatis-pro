@@ -1,11 +1,11 @@
 id = "ruyimg.mybatis-pro"
 name = "MyBatisCodeHelperPro"
-version = "0.5.3"
+version = "0.5.4"
 description = "Full-featured MyBatis & MyBatis-Plus productivity suite for OpenIDEA: bidirectional Java/Kotlin Mapper ↔ XML navigation, Find Usages & Rename, dynamic method-name-to-SQL completion & generation, XML/OGNL/#{} completion & inspections, incremental CRUD & multi-layer code generator, Java Entity → DDL, SQL → ResultMap/Code, JOIN builder, TestCase & mock data generator, MyBatis SQL Log → executable SQL, console highlighting, optional pure-Java SQL capture agent, MCP tools, and AI Skills/Prompts."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-mybatis-pro"
 license = "Apache-2.0"
-change-notes = "0.5.3 — Handle JDBC brace-escaped (`{...;...}` and `}}` escapes), single/double-quoted values, and proxy-wrapped Oracle JDBC URLs when sanitizing datasource credentials in MCP and panel snapshot projections."
+change-notes = "0.5.4 — Audit hardening: preserve existing Mapper/Service/Controller/Kotlin Entity files and initialized fields during incremental CRUD merge, sanitize MBG/TestCase config projections, match JDBC URL stop delimiters per syntax (+ Teradata comma params), fix credential leakage/range cap in runtime datasource sync, reject unsafe writeArtifacts paths, write before deleting XML in migrate-annotation-xml, and fix FROM-before-SELECT projection slicing."
 categories = ["frameworks", "tools"]
 icon = "icons/mybatis.svg"
 icon-dark = "icons/mybatis_dark.svg"

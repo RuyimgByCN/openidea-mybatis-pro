@@ -194,9 +194,27 @@ fn apply_incremental_merge(
                 art.content = merge_incremental_xml(&existing, &art.content);
             } else if art.kind == "entity" && !cfg.kotlin {
                 art.content = merge_incremental_entity(&existing, table);
+            } else {
+                // Preserve existing Mapper/Service/Controller/Kotlin Entity files instead of overwriting custom code.
+                art.content = existing;
             }
         }
     }
+}
+
+fn is_safe_relative_project_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 impl MyBatisPlugin {
@@ -528,7 +546,7 @@ impl MyBatisPlugin {
                 let pkg = params["packageName"].as_str().unwrap_or("com.example");
                 let model = self.cache.get_or_init(&root);
                 let tables = model.all_tables();
-                let mb_cfg = model.merged_config.clone();
+                let mb_cfg = model.merged_config.without_password();
                 let cfg = CrudGenConfig {
                     dialect,
                     package_name: pkg.to_owned(),
@@ -557,7 +575,7 @@ impl MyBatisPlugin {
                     let content = item["content"]
                         .as_str()
                         .ok_or_else(|| Error::Invalid("Artifact missing content".into()))?;
-                    if path.contains("..") {
+                    if !is_safe_relative_project_path(path) {
                         return Err(Error::Invalid(format!("Unsafe path `{path}`")));
                     }
                     proj.write_file(path, content)?;
@@ -700,7 +718,7 @@ impl MyBatisPlugin {
                             .unwrap_or(&x.path)
                             .to_owned()
                     });
-                let cfg = model.merged_config.clone();
+                let cfg = model.merged_config.without_password();
                 let method = method_name.and_then(|mn| mapper.methods.iter().find(|mm| mm.name == mn));
                 let code = generate_mapper_testcase(&mapper, method, pure_mybatis);
                 let shared_config_xml = if pure_mybatis && shared_config {
@@ -1311,6 +1329,11 @@ impl Plugin for MyBatisPlugin {
                     )
                     .ok_or_else(|| Error::Invalid("Method already has an SQL annotation".into()))?;
                     let updated_mapper = apply_single_edit(&m_text, &ann_edit);
+                    if let Some(p) = &proj {
+                        p.write_file(&mapper.path, &updated_mapper)?;
+                    } else {
+                        let _ = host::copy_to_clipboard(&ann_edit.text);
+                    }
                     editor.apply_edits(
                         doc.version,
                         &[openidea_plugin::TextEdit {
@@ -1318,11 +1341,6 @@ impl Plugin for MyBatisPlugin {
                             text: String::new(),
                         }],
                     )?;
-                    if let Some(p) = &proj {
-                        p.write_file(&mapper.path, &updated_mapper)?;
-                    } else {
-                        let _ = host::copy_to_clipboard(&ann_edit.text);
-                    }
                     host::notify(
                         NotificationLevel::Info,
                         "MyBatisCodeHelperPro",
@@ -3129,5 +3147,275 @@ mod tests {
             ),
             ("jdbc:p6spy:oracle:thin:demo/***@localhost:1521:xe".into(), true)
         );
+    }
+
+    #[test]
+    fn audit_fixes_preserve_existing_layers_sanitize_exports_runtime_and_edge_cases() {
+        // 1. Incremental merge preserves existing Mapper/Service/Kotlin Entity & initialized fields without duplication,
+        // and writeArtifacts rejects traversal/absolute/Windows-drive/backslash paths.
+        {
+            let mock = MockHost::install().with_capabilities(&[
+                "project.read",
+                "project.write",
+                "storage",
+                "events",
+            ]);
+            mock.set_project_root(Some("/project"));
+            mock.add_file(
+                "schema.sql",
+                "CREATE TABLE sys_user (id BIGINT PRIMARY KEY, user_name VARCHAR(64), email VARCHAR(128));",
+            );
+            mock.add_file(
+                "src/main/java/com/example/entity/SysUser.java",
+                "package com.example.entity;\npublic class SysUser {\n    private Long id;\n    private String userName = \"\";\n    public void customEntityMethod() {}\n}\n",
+            );
+            mock.add_file(
+                "src/main/java/com/example/mapper/SysUserMapper.java",
+                "package com.example.mapper;\npublic interface SysUserMapper {\n    int customMapperMethod();\n}\n",
+            );
+            mock.add_file(
+                "src/main/java/com/example/service/SysUserService.java",
+                "package com.example.service;\npublic interface SysUserService {\n    void customServiceMethod();\n}\n",
+            );
+            mock.add_file(
+                "src/main/kotlin/com/example/entity/SysUser.kt",
+                "package com.example.entity\ndata class SysUser(val id: Long) {\n    fun customKt(): Boolean = true\n}\n",
+            );
+
+            let mut plugin = MyBatisPlugin::default();
+            plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+            let inv = mock.invocation();
+
+            let call_rpc = |p: &mut MyBatisPlugin, id: u64, method: &str, params: Value| -> Value {
+                let msg = json!({ "op": "rpc", "id": id, "method": method, "params": params }).to_string();
+                p.handle("mybatis-pro", ViewEvent::Message(msg), &inv).unwrap();
+                let msgs = mock.view_messages();
+                let (_, raw) = msgs.last().unwrap();
+                serde_json::from_str(raw).unwrap()
+            };
+
+            let batch = call_rpc(
+                &mut plugin,
+                1,
+                "generateBatchCrud",
+                json!({ "tableNames": ["sys_user"], "packageName": "com.example", "generateService": true }),
+            );
+            assert_eq!(batch["ok"], true);
+            let wr = call_rpc(
+                &mut plugin,
+                2,
+                "writeArtifacts",
+                json!({ "artifacts": batch["data"]["artifacts"] }),
+            );
+            assert_eq!(wr["ok"], true);
+
+            let proj = host::projects().unwrap().into_iter().next().unwrap();
+            let entity_java = proj
+                .read_file("src/main/java/com/example/entity/SysUser.java")
+                .unwrap();
+            assert!(entity_java.contains("customEntityMethod()"));
+            assert_eq!(entity_java.matches("userName").count(), 1, "initialized field duplicated: {entity_java}");
+            assert!(entity_java.contains("private String email;"));
+
+            let mapper_java = proj
+                .read_file("src/main/java/com/example/mapper/SysUserMapper.java")
+                .unwrap();
+            assert!(mapper_java.contains("customMapperMethod()"));
+            let service_java = proj
+                .read_file("src/main/java/com/example/service/SysUserService.java")
+                .unwrap();
+            assert!(service_java.contains("customServiceMethod()"));
+
+            let kt_crud = call_rpc(
+                &mut plugin,
+                3,
+                "generateCrud",
+                json!({ "tableName": "sys_user", "packageName": "com.example", "kotlin": true }),
+            );
+            assert_eq!(kt_crud["ok"], true);
+            call_rpc(
+                &mut plugin,
+                4,
+                "writeArtifacts",
+                json!({ "artifacts": kt_crud["data"]["artifacts"] }),
+            );
+            let kt_entity = proj
+                .read_file("src/main/kotlin/com/example/entity/SysUser.kt")
+                .unwrap();
+            assert!(kt_entity.contains("customKt()"));
+
+            for bad_path in ["/etc/passwd", "C:/evil.java", "src\\evil.java", "src/../evil.java"] {
+                let err_res = call_rpc(
+                    &mut plugin,
+                    5,
+                    "writeArtifacts",
+                    json!({ "artifacts": [{ "path": bad_path, "content": "x" }] }),
+                );
+                assert_eq!(err_res["ok"], false, "path `{bad_path}` must be rejected");
+            }
+        }
+
+        // 2. MBG export, generateTestCase RPC, FileAction TestCase, delimiter-aware URLs, and properties colon-kv.
+        {
+            let mock = MockHost::install().with_capabilities(&[
+                "project.read",
+                "database.sources",
+                "storage",
+                "events",
+            ]);
+            mock.set_project_root(Some("/project"));
+            mock.add_file(
+                "src/main/resources/application.properties",
+                "spring.datasource.url: jdbc:mysql://localhost:3306/app?user=demo&password=PRE;SUF)TAIL&useSSL=false\nspring.datasource.username=demo\nspring.datasource.password=AUDIT_FAKE_DB_PASSWORD\n",
+            );
+            let mapper_src = "package com.example.mapper;\npublic interface AuditMapper {\n    int countAll();\n}\n";
+            mock.add_file(
+                "src/main/java/com/example/mapper/AuditMapper.java",
+                mapper_src,
+            );
+            mock.add_file("schema.sql", "CREATE TABLE sys_audit (id BIGINT PRIMARY KEY);");
+
+            let mut plugin = MyBatisPlugin::default();
+            plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+            let inv = mock.invocation();
+
+            // Colon-separated properties parsed & delimiter-aware query password masked cleanly.
+            let mcp_ctx = plugin.call("get_mybatis_context", "{}", &inv).unwrap();
+            assert!(!mcp_ctx.contains("AUDIT_FAKE_DB_PASSWORD"));
+            assert!(!mcp_ctx.contains("PRE;SUF)TAIL"));
+            assert!(!mcp_ctx.contains("SUF)TAIL"));
+            let ctx_json: Value = serde_json::from_str(&mcp_ctx).unwrap();
+            assert_eq!(
+                ctx_json["config"]["datasourceUrl"],
+                "jdbc:mysql://localhost:3306/app?user=demo&password=***&useSSL=false"
+            );
+
+            // Semicolon and Teradata comma URL sanitization controls.
+            assert_eq!(
+                crate::model::sanitize_datasource_url_with_flag(
+                    "jdbc:sqlserver://localhost:1433;user=sa;password=PRE&SUF)TAIL;encrypt=true"
+                ),
+                (
+                    "jdbc:sqlserver://localhost:1433;user=sa;password=***;encrypt=true".into(),
+                    true
+                )
+            );
+            assert_eq!(
+                crate::model::sanitize_datasource_url_with_flag(
+                    "jdbc:teradata://dbhost/DATABASE=demo,USER=u,PASSWORD=TD_SECRET,CHARSET=UTF8"
+                ),
+                (
+                    "jdbc:teradata://dbhost/DATABASE=demo,USER=u,PASSWORD=***,CHARSET=UTF8".into(),
+                    true
+                )
+            );
+
+            // exportSchemaDocs(mode="mbg") & generateTestCase RPC do not leak AUDIT_FAKE_DB_PASSWORD.
+            let mbg_msg = json!({ "op": "rpc", "id": 10, "method": "exportSchemaDocs", "params": { "mode": "mbg" } }).to_string();
+            plugin.handle("mybatis-pro", ViewEvent::Message(mbg_msg), &inv).unwrap();
+            let (_, mbg_raw) = mock.view_messages().last().cloned().unwrap();
+            assert!(!mbg_raw.contains("AUDIT_FAKE_DB_PASSWORD"));
+            assert!(!mbg_raw.contains("PRE;SUF)TAIL"));
+
+            let tc_msg = json!({ "op": "rpc", "id": 11, "method": "generateTestCase", "params": { "mapperFqn": "com.example.mapper.AuditMapper" } }).to_string();
+            plugin.handle("mybatis-pro", ViewEvent::Message(tc_msg), &inv).unwrap();
+            let (_, tc_raw) = mock.view_messages().last().cloned().unwrap();
+            assert!(!tc_raw.contains("AUDIT_FAKE_DB_PASSWORD"));
+            assert!(!tc_raw.contains("PRE;SUF)TAIL"));
+
+            // FileActions TestCase generator does not embed AUDIT_FAKE_DB_PASSWORD.
+            let fa = plugin.file_actions(
+                &ProviderDoc {
+                    path: "src/main/java/com/example/mapper/AuditMapper.java".into(),
+                    language: "java".into(),
+                    version: 1,
+                    text: mapper_src.into(),
+                },
+                Range::new(Position::new(2, 4), Position::new(2, 4)),
+            );
+            let tc_act = fa
+                .iter()
+                .find(|a| a.title.contains("Generate TestCase"))
+                .expect("expected TestCase action");
+            let shared_cfg_op = tc_act
+                .operations
+                .iter()
+                .find_map(|op| match op {
+                    openidea_plugin::file_actions::FileOperation::Create { path, text, .. }
+                        if path.ends_with("mybatisTestConfiguration.xml") =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .expect("expected mybatisTestConfiguration.xml op");
+            assert!(!shared_cfg_op.contains("AUDIT_FAKE_DB_PASSWORD"));
+            assert!(!shared_cfg_op.contains("PRE;SUF)TAIL"));
+
+            // 3. runtime.rs parse_jdbc_url never leaks credentials into host & parse_port_range caps span.
+            let (drv1, h1, p1, db1) = crate::runtime::parse_jdbc_url(
+                "jdbc:sqlserver://localhost;databaseName=demo;user=sa;password=SYNC_SECRET",
+            );
+            assert_eq!(drv1, "sqlServer");
+            assert_eq!(h1.as_deref(), Some("localhost"));
+            assert_eq!(p1, None);
+            assert_eq!(db1.as_deref(), Some("demo"));
+
+            let (drv2, h2, p2, db2) = crate::runtime::parse_jdbc_url(
+                "jdbc:mysql://appuser:SYNC_SECRET@db.internal:3307/orders?useSSL=false",
+            );
+            assert_eq!(drv2, "mysql");
+            assert_eq!(h2.as_deref(), Some("db.internal"));
+            assert_eq!(p2, Some(3307));
+            assert_eq!(db2.as_deref(), Some("orders"));
+
+            let (drv3, h3, p3, db3) = crate::runtime::parse_jdbc_url(
+                "jdbc:oracle:thin:demo/ORACLE_SEC@ora.internal:1521/orclpdb1",
+            );
+            assert_eq!(drv3, "oracle");
+            assert_eq!(h3.as_deref(), Some("ora.internal"));
+            assert_eq!(p3, Some(1521));
+            assert_eq!(db3.as_deref(), Some("orclpdb1"));
+
+            assert_eq!(crate::runtime::parse_port_range("1024-65535"), (1024, 1039));
+        }
+
+        // 4. sql_to_mybatis does not panic when FROM appears before SELECT.
+        let non_select_arts = sql_to_mybatis(
+            "DELETE FROM t WHERE id IN (SELECT id FROM t2)",
+            "com.example",
+            "DelResult",
+            &[],
+        );
+        assert!(!non_select_arts.is_empty());
+
+        // 5. migrate-annotation-xml does not delete XML statement when project.write is denied.
+        {
+            let mock = MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "editor.write",
+                "storage",
+                "events",
+            ]);
+            mock.set_project_root(Some("/project"));
+            let mapper_src = "package com.example.mapper;\npublic interface MigMapper {\n    String findName(Long id);\n}\n";
+            let xml_src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mapper namespace=\"com.example.mapper.MigMapper\">\n    <select id=\"findName\" resultType=\"string\">SELECT name FROM t WHERE id = #{id}</select>\n</mapper>\n";
+            mock.add_file("/project/src/main/java/com/example/mapper/MigMapper.java", mapper_src);
+            mock.add_file("/project/src/main/resources/mapper/MigMapper.xml", xml_src);
+            mock.open_editor(
+                "/project/src/main/resources/mapper/MigMapper.xml",
+                "xml",
+                xml_src,
+                &[(2, 10, 2, 10)],
+            );
+
+            let mut plugin = MyBatisPlugin::default();
+            plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+            let inv = mock.invocation();
+            let err = plugin.run_command("migrate-annotation-xml", &inv, None).unwrap_err();
+            assert!(matches!(err, Error::Denied(_)), "expected Denied error: {err:?}");
+            assert_eq!(mock.editor_text(), xml_src, "XML editor must remain intact if write_file fails");
+        }
     }
 }

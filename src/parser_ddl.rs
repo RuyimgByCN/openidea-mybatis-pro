@@ -256,6 +256,18 @@ pub fn java_type_to_sql(java_type: &str, dialect: SqlDialect) -> String {
     }
 }
 
+fn split_properties_kv(line: &str) -> Option<(&str, &str)> {
+    let eq_pos = line.find('=');
+    let colon_pos = line.find(':');
+    let sep = match (eq_pos, colon_pos) {
+        (Some(e), Some(c)) => e.min(c),
+        (Some(e), None) => e,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    Some((&line[..sep], &line[sep + 1..]))
+}
+
 /// Extracts `mybatis.*`, `mybatis-plus.*`, and `spring.datasource.*` from application.yml/.yaml/.properties.
 pub fn parse_spring_mybatis_config(path: &str, text: &str) -> Option<MyBatisConfig> {
     let (clean, _) = strip_bom(text);
@@ -269,7 +281,7 @@ pub fn parse_spring_mybatis_config(path: &str, text: &str) -> Option<MyBatisConf
             if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
                 continue;
             }
-            if let Some((k, v)) = t.split_once('=').or_else(|| t.split_once(':')) {
+            if let Some((k, v)) = split_properties_kv(t) {
                 found |= apply_config_kv(k.trim(), v.trim(), &mut cfg);
             }
         }

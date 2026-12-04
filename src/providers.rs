@@ -1957,7 +1957,7 @@ pub fn provide_file_actions(
                 existing_shared.as_deref(),
                 &mapper.fqn,
                 xml_res.as_deref(),
-                &model.merged_config,
+                &model.merged_config.without_password(),
             );
             let title = if let Some(m) = method_opt {
                 format!("MyBatis: Generate TestCase for `{}.{}`", mapper.simple_name, m.name)

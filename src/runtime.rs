@@ -23,7 +23,7 @@ pub fn parse_port_range(raw: &str) -> (u16, u16) {
         && start >= 1024
         && start <= end
     {
-        return (start, end);
+        return (start, end.min(start.saturating_add(15)));
     }
     if let Ok(single) = trimmed.parse::<u16>()
         && single >= 1024
@@ -117,7 +117,45 @@ pub fn sync_datasource_to_openidea(project: &Project, cfg: &MyBatisConfig) -> Re
     Ok(ds_id.into())
 }
 
-fn parse_jdbc_url(url: &str) -> (&'static str, Option<String>, Option<u16>, Option<String>) {
+fn split_host_port(host_port: &str) -> (Option<String>, Option<u16>) {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if trimmed.starts_with('[') {
+        if let Some((h, p)) = trimmed.rsplit_once("]:") {
+            return (Some(format!("{h}]")), p.parse::<u16>().ok());
+        }
+        return (Some(trimmed.to_owned()), None);
+    }
+    if let Some((h, p)) = trimmed.split_once(':') {
+        let clean_h = h.trim();
+        return (
+            (!clean_h.is_empty()).then(|| clean_h.to_owned()),
+            p.trim().parse::<u16>().ok(),
+        );
+    }
+    (Some(trimmed.to_owned()), None)
+}
+
+fn extract_semicolon_db(tail: &str) -> Option<String> {
+    for part in tail.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let kl = k.trim().to_ascii_lowercase();
+            if matches!(kl.as_str(), "databasename" | "database" | "db") {
+                let clean = v.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_jdbc_url(
+    url: &str,
+) -> (&'static str, Option<String>, Option<u16>, Option<String>) {
     let lower = url.to_ascii_lowercase();
     let driver = if lower.contains(":postgresql:") {
         "postgres"
@@ -134,25 +172,67 @@ fn parse_jdbc_url(url: &str) -> (&'static str, Option<String>, Option<u16>, Opti
     };
 
     if driver == "sqlite" {
-        let db = url.strip_prefix("jdbc:sqlite:").unwrap_or(url).to_owned();
-        return (driver, None, None, Some(db));
+        let db = url
+            .strip_prefix("jdbc:sqlite:")
+            .unwrap_or(url)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        return (driver, None, None, (!db.is_empty()).then(|| db.to_owned()));
     }
 
     if let Some(idx) = url.find("://") {
-        let rest = &url[idx + 3..];
-        let (authority, path_part) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = if let Some((h, p)) = authority.split_once(':') {
-            (h.to_owned(), p.parse::<u16>().ok())
+        let after_scheme = &url[idx + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', ';', '#'])
+            .unwrap_or(after_scheme.len());
+        let raw_auth = &after_scheme[..auth_end];
+        let tail = &after_scheme[auth_end..];
+        let host_port = raw_auth.rsplit_once('@').map_or(raw_auth, |(_, hp)| hp);
+        let (host, port) = split_host_port(host_port);
+        let db = if let Some(after_slash) = tail.strip_prefix('/') {
+            let d = after_slash.split(['?', ';', '#']).next().unwrap_or("").trim();
+            if !d.is_empty() {
+                Some(d.to_owned())
+            } else {
+                extract_semicolon_db(tail)
+            }
         } else {
-            (authority.to_owned(), None)
+            extract_semicolon_db(tail)
         };
-        let db = path_part.split('?').next().unwrap_or("").trim();
-        return (
-            driver,
-            Some(host),
-            port,
-            if db.is_empty() { None } else { Some(db.to_owned()) },
-        );
+        return (driver, host, port, db);
     }
+
+    if driver == "oracle"
+        && let Some(at_pos) = url.find('@')
+    {
+        let after_at = url[at_pos + 1..]
+            .split(['?', ';', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !after_at.is_empty() && !after_at.starts_with('(') {
+            let (hp, slash_db) = match after_at.split_once('/') {
+                Some((hp, d)) => (hp, Some(d.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
+                None => (after_at, None),
+            };
+            let mut parts = hp.split(':');
+            let host = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let p1 = parts.next().map(str::trim).unwrap_or("");
+            let p2 = parts.next().map(str::trim).unwrap_or("");
+            if let Ok(port_num) = p1.parse::<u16>() {
+                let db = slash_db.or_else(|| (!p2.is_empty()).then(|| p2.to_owned()));
+                return (driver, host, Some(port_num), db);
+            }
+            let db = slash_db.or_else(|| (!p1.is_empty()).then(|| p1.to_owned()));
+            return (driver, host, None, db);
+        }
+    }
+
     (driver, None, None, None)
 }

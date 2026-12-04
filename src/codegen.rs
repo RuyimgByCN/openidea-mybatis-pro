@@ -803,6 +803,13 @@ fn format_json_object_expr(table: &DdlTable, alias: Option<&str>, dialect: SqlDi
     }
 }
 
+fn has_java_field(existing_java: &str, field: &str) -> bool {
+    [";", " =", "="].iter().any(|suffix| {
+        existing_java.contains(&format!(" {field}{suffix}"))
+            || existing_java.contains(&format!("\t{field}{suffix}"))
+    })
+}
+
 /// Safely merges missing fields from a generated Entity into an existing Entity while preserving custom methods.
 pub fn merge_incremental_entity(existing_java: &str, table: &DdlTable) -> String {
     let Some(close_brace) = existing_java.rfind('}') else {
@@ -815,8 +822,7 @@ pub fn merge_incremental_entity(existing_java: &str, table: &DdlTable) -> String
         } else {
             col.java_field.clone()
         };
-        let needle = format!(" {field};");
-        if !existing_java.contains(&needle) {
+        if !has_java_field(existing_java, &field) {
             if !col.comment.is_empty() {
                 additions.push_str(&format!("\n    /** {} */", col.comment));
             }
@@ -1056,7 +1062,7 @@ fn extract_select_projection_pairs(sql: &str, matched_tables: &[&DdlTable]) -> V
     let Some(sel) = upper.find("SELECT") else {
         return vec![("id".into(), "id".into())];
     };
-    let Some(from) = upper.find(" FROM ") else {
+    let Some(from) = upper[sel + 6..].find(" FROM ").map(|r| sel + 6 + r) else {
         return vec![("id".into(), "id".into())];
     };
     let proj = sql[sel + 6..from].trim();
