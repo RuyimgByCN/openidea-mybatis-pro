@@ -334,11 +334,11 @@ fn tokenize_xml_and_text(text: &str) -> Vec<XmlTok> {
             let next_b = bytes.get(pos + 1).copied().unwrap_or(0);
             if next_b == b'/' {
                 flush_text(&text[text_start..pos], &mut out);
-                let end = text[pos..]
-                    .find('>')
-                    .map(|e| pos + e + 1)
-                    .unwrap_or(text.len());
-                let name = text[pos + 2..end.saturating_sub(1)].trim().to_owned();
+                let (end, name_end) = match text[pos..].find('>') {
+                    Some(e) => (pos + e + 1, pos + e),
+                    None => (text.len(), text.len()),
+                };
+                let name = text.get(pos + 2..name_end).unwrap_or("").trim().to_owned();
                 out.push(XmlTok::CloseTag(name));
                 pos = end;
                 text_start = pos;

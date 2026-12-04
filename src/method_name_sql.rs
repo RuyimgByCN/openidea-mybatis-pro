@@ -572,8 +572,7 @@ fn parse_where_clauses(where_part: &str, metas: &[FieldMeta]) -> Vec<ConditionPa
 
 fn next_logical_chunk(s: &str) -> (&str, String, &str) {
     let bytes = s.as_bytes();
-    let mut i = 1usize;
-    while i < bytes.len() {
+    for (i, _) in s.char_indices().skip(1) {
         if s[i..].starts_with("And")
             && (i + 3 == bytes.len() || bytes[i + 3].is_ascii_uppercase())
         {
@@ -585,7 +584,6 @@ fn next_logical_chunk(s: &str) -> (&str, String, &str) {
         {
             return (&s[..i], "OR".into(), &s[i + 2..]);
         }
-        i += 1;
     }
     (s, String::new(), "")
 }

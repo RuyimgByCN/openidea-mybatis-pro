@@ -662,11 +662,11 @@ fn render_service_impl(entity_name: &str, cfg: &CrudGenConfig) -> String {
             pkg = cfg.package_name
         );
     }
-    let mapper_var = format!(
-        "{}{}Mapper",
-        entity_name.chars().next().unwrap_or('m').to_ascii_lowercase(),
-        &entity_name[1..]
-    );
+    let mut chars = entity_name.chars();
+    let mapper_var = match chars.next() {
+        Some(first) => format!("{}{}Mapper", first.to_ascii_lowercase(), chars.as_str()),
+        None => "entityMapper".to_owned(),
+    };
     format!(
         "package {pkg}.service.impl;\n\nimport {pkg}.entity.{entity_name};\nimport {pkg}.mapper.{entity_name}Mapper;\nimport {pkg}.service.{entity_name}Service;\nimport org.springframework.stereotype.Service;\nimport java.util.List;\n\n@Service\npublic class {entity_name}ServiceImpl implements {entity_name}Service {{\n\n    private final {entity_name}Mapper {mapper_var};\n\n    public {entity_name}ServiceImpl({entity_name}Mapper {mapper_var}) {{\n        this.{mapper_var} = {mapper_var};\n    }}\n\n    @Override public {entity_name} findById(Long id) {{ return {mapper_var}.selectByPrimaryKey(id); }}\n    @Override public List<{entity_name}> list({entity_name} query) {{ return {mapper_var}.selectList(query); }}\n    @Override public int create({entity_name} record) {{ return {mapper_var}.insertSelective(record); }}\n    @Override public int update({entity_name} record) {{ return {mapper_var}.updateByPrimaryKeySelective(record); }}\n    @Override public int deleteById(Long id) {{ return {mapper_var}.deleteByPrimaryKey(id); }}\n}}\n",
         pkg = cfg.package_name

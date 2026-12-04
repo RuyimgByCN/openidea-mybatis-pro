@@ -137,7 +137,7 @@ pub fn extract_ognl_root_vars(expr: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && (in_single || in_double) {
-            i += 2;
+            i += 1 + expr[i + 1..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         if b == b'\'' && !in_double {
@@ -1347,7 +1347,7 @@ pub fn extract_ognl_member_chains(expr: &str) -> Vec<Vec<String>> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && (in_single || in_double) {
-            i += 2;
+            i += 1 + expr[i + 1..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         if b == b'\'' && !in_double {

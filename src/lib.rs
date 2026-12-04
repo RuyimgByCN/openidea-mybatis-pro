@@ -3536,4 +3536,103 @@ mod tests {
             assert_eq!(mock.editor_text(), xml_src, "XML editor must remain intact if write_file fails");
         }
     }
+
+    #[test]
+    fn non_ascii_filenames_and_utf8_edge_cases_never_panic() {
+        let _mock = MockHost::install();
+        let mut plugin = MyBatisPlugin::default();
+
+        // 1. Public SDK entry point `DocumentIndexer::index` with non-ASCII filenames at prefix lengths >=7, 5..6, and <5.
+        for (path, ns, expected_key) in [
+            (
+                "/project/用户映射.xml",
+                "com.example.UserMapper",
+                "mb-xml#com.example.UserMapper::get",
+            ),
+            (
+                "/project/日志配置.xml",
+                "com.example.LogMapper",
+                "mb-xml#com.example.LogMapper::get",
+            ),
+            (
+                "/project/中.xml",
+                "com.example.ShortMapper",
+                "mb-xml#com.example.ShortMapper::get",
+            ),
+        ] {
+            let xml = format!(
+                "<mapper namespace=\"{ns}\"><select id=\"get\">SELECT 1</select></mapper>"
+            );
+            let edges = plugin.index(&IndexDoc {
+                path: path.into(),
+                text: xml,
+                symbols: Vec::new(),
+            });
+            assert!(
+                edges.definitions.iter().any(|d| d.key == expected_key),
+                "missing definition {expected_key} for {path}: {:?}",
+                edges.definitions
+            );
+        }
+
+        // Case-insensitive ASCII logback/log4j XML exclusion still skips cleanly.
+        for ignored_xml in ["/project/logback-spring.xml", "/project/LOG4J2.XML"] {
+            let edges = plugin.index(&IndexDoc {
+                path: ignored_xml.into(),
+                text: "<mapper namespace=\"com.example.Ignored\"><select id=\"x\">SELECT 1</select></mapper>".into(),
+                symbols: Vec::new(),
+            });
+            assert!(edges.definitions.is_empty() && edges.references.is_empty() && edges.markers.is_empty());
+        }
+
+        // Non-ASCII Java Mapper filename through public `DocumentIndexer::index`.
+        let java_edges = plugin.index(&IndexDoc {
+            path: "/project/用户Mapper.java".into(),
+            text: "package com.example;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface UserMapper { String get(Long id); }\n".into(),
+            symbols: Vec::new(),
+        });
+        assert!(
+            java_edges
+                .definitions
+                .iter()
+                .any(|d| d.key == "mb-java#com.example.UserMapper::get")
+        );
+
+        // 2. Formatter handles unclosed non-ASCII closing tags without panicking.
+        let _ = crate::formatter::format_mybatis_xml(
+            "<mapper></用户",
+            None,
+            FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+            },
+        );
+
+        // 3. Method-name SQL generator handles non-ASCII method substrings without panicking.
+        let _ = crate::method_name_sql::generate_sql_from_method_name(
+            "findBy名称AndStatus",
+            None,
+            None,
+            false,
+        );
+
+        // 4. OGNL root var extraction handles escaped multi-byte UTF-8 chars cleanly.
+        let vars = crate::dynamic_sql::extract_ognl_root_vars("status == '\\中文' and id != null");
+        assert_eq!(vars, vec!["status".to_owned(), "id".to_owned()]);
+
+        // 5. CRUD codegen handles non-ASCII entity names cleanly without panicking.
+        let mut tbl = crate::parser_ddl::parse_ddl_tables(
+            "CREATE TABLE sys_user (id BIGINT PRIMARY KEY AUTO_INCREMENT);",
+            None,
+            "test",
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        tbl.name = "用户".into();
+        let mut cfg = crate::codegen::CrudGenConfig::default();
+        cfg.framework = MyBatisFramework::MyBatis;
+        let arts = crate::codegen::generate_crud(&tbl, &cfg);
+        assert!(!arts.is_empty());
+    }
 }

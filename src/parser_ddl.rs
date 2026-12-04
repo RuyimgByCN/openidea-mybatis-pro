@@ -124,7 +124,10 @@ fn apply_alter_table(stmt: &str, tables: &mut Vec<DdlTable>) {
     let Some(add_pos) = upper.find(" ADD ") else {
         return;
     };
-    let raw_tbl = stmt["ALTER TABLE".len()..add_pos].trim();
+    let Some(raw_tbl) = stmt.get("ALTER TABLE".len()..add_pos) else {
+        return;
+    };
+    let raw_tbl = raw_tbl.trim();
     let (_, tbl_name) = split_schema_and_name(&unquote_ident(raw_tbl));
     let Some(table) = tables
         .iter_mut()

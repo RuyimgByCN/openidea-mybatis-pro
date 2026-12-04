@@ -23,6 +23,12 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     h.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 pub fn content_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in text.as_bytes() {
@@ -155,8 +161,8 @@ fn classify_navigation_doc(path: &str, lang: &str, text: &str) -> NavDocKind {
         "xml" => {
             let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
             if file.eq_ignore_ascii_case("pom.xml")
-                || (file.len() >= 7 && file[..7].eq_ignore_ascii_case("logback"))
-                || (file.len() >= 5 && file[..5].eq_ignore_ascii_case("log4j"))
+                || starts_with_ascii_ci(file, b"logback")
+                || starts_with_ascii_ci(file, b"log4j")
             {
                 return NavDocKind::Skip;
             }
