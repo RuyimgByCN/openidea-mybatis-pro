@@ -411,19 +411,27 @@ pub struct SanitizedMyBatisConfig {
 
 impl MyBatisConfig {
     pub fn sanitized(&self) -> SanitizedMyBatisConfig {
+        let (datasource_url, url_had_secret) = match self.datasource_url.as_deref() {
+            Some(url) => {
+                let (sanitized, had) = sanitize_datasource_url_with_flag(url);
+                (Some(sanitized), had)
+            }
+            None => (None, false),
+        };
         SanitizedMyBatisConfig {
             mapper_locations: self.mapper_locations.clone(),
             mapper_scan_packages: self.mapper_scan_packages.clone(),
             type_aliases: self.type_aliases.clone(),
             type_aliases_packages: self.type_aliases_packages.clone(),
             map_underscore_to_camel_case: self.map_underscore_to_camel_case,
-            datasource_url: self.datasource_url.as_deref().map(sanitize_datasource_url),
+            datasource_url,
             datasource_user: self.datasource_user.clone(),
             datasource_driver: self.datasource_driver.clone(),
             has_datasource_password: self
                 .datasource_password
                 .as_deref()
-                .is_some_and(|p| !p.is_empty()),
+                .is_some_and(|p| !p.is_empty())
+                || url_had_secret,
         }
     }
 
@@ -442,11 +450,53 @@ impl MyBatisConfig {
     }
 }
 
-/// Redacts inline passwords in JDBC/datasource URLs (`//user:pass@` and `password=` / `passwd=` params).
-pub fn sanitize_datasource_url(url: &str) -> String {
-    let mut out = url.to_owned();
+fn is_secret_param_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(lower.as_str(), "pwd" | "pass")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+}
 
-    // Redact `//user:secret@host` authority credentials if present.
+/// Redacts inline passwords across JDBC URL forms and returns `(sanitized_url, redacted)`.
+pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
+    let mut out = url.to_owned();
+    let mut redacted = false;
+
+    // 1. Oracle JDBC inline credentials: `jdbc:oracle:<driver>:<user>/<pass>@<target>`.
+    if out.len() >= 12
+        && out.is_char_boundary(12)
+        && out[..12].eq_ignore_ascii_case("jdbc:oracle:")
+        && let Some(driver_colon_rel) = out[12..].find(':')
+    {
+        let cred_start = 12 + driver_colon_rel + 1;
+        if cred_start < out.len()
+            && !out[cred_start..].starts_with('@')
+            && !out[cred_start..].starts_with("//")
+        {
+            let query_start = out[cred_start..]
+                .find(['?', '#'])
+                .map_or(out.len(), |r| cred_start + r);
+            let at_rel = out[cred_start..query_start]
+                .find("@//")
+                .or_else(|| out[cred_start..query_start].find("@("))
+                .or_else(|| out[cred_start..query_start].rfind('@'));
+            if let Some(at_rel) = at_rel {
+                let at_pos = cred_start + at_rel;
+                let cred_part = &out[cred_start..at_pos];
+                if let Some(sep_rel) = cred_part.find('/').or_else(|| cred_part.find(':')) {
+                    let secret_start = cred_start + sep_rel + 1;
+                    if secret_start < at_pos && &out[secret_start..at_pos] != "***" {
+                        out.replace_range(secret_start..at_pos, "***");
+                        redacted = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Standard URI authority `//user:secret@host` (MySQL, PostgreSQL, Oracle `@//...`, etc.).
     if let Some(auth_start) = out.find("//").map(|i| i + 2) {
         let auth_end = out[auth_start..]
             .find(['/', '?', '#'])
@@ -454,36 +504,54 @@ pub fn sanitize_datasource_url(url: &str) -> String {
         if let Some(at_rel) = out[auth_start..auth_end].rfind('@') {
             let at_pos = auth_start + at_rel;
             if let Some(colon_rel) = out[auth_start..at_pos].find(':') {
-                let colon_pos = auth_start + colon_rel;
-                out.replace_range((colon_pos + 1)..at_pos, "***");
+                let secret_start = auth_start + colon_rel + 1;
+                if secret_start < at_pos && &out[secret_start..at_pos] != "***" {
+                    out.replace_range(secret_start..at_pos, "***");
+                    redacted = true;
+                }
             }
         }
     }
 
-    // Redact query/semicolon parameters named `password=` or `passwd=` (case-insensitive).
+    // 3. Key-value credential parameters after `?`, `&`, `;`, `:`, or `(`.
     let mut scan_from = 0usize;
     while scan_from < out.len() {
-        let lower = out.to_ascii_lowercase();
-        let next_pw = ["?password=", "&password=", ";password=", "?passwd=", "&passwd=", ";passwd="]
-            .iter()
-            .filter_map(|pat| {
-                lower[scan_from..]
-                    .find(pat)
-                    .map(|rel| (scan_from + rel, pat.len()))
-            })
-            .min_by_key(|(pos, _)| *pos);
-        let Some((pat_pos, pat_len)) = next_pw else {
+        let Some(delim_rel) = out[scan_from..].find(['?', '&', ';', ':', '(']) else {
             break;
         };
-        let val_start = pat_pos + pat_len;
-        let val_end = out[val_start..]
-            .find(['&', ';', '#'])
-            .map_or(out.len(), |rel| val_start + rel);
-        out.replace_range(val_start..val_end, "***");
-        scan_from = val_start + 3;
+        let key_start = scan_from + delim_rel + 1;
+        let bytes = out.as_bytes();
+        let mut key_end = key_start;
+        while key_end < bytes.len()
+            && (bytes[key_end].is_ascii_alphanumeric()
+                || matches!(bytes[key_end], b'.' | b'_' | b'-'))
+        {
+            key_end += 1;
+        }
+        if key_end > key_start && key_end < bytes.len() && bytes[key_end] == b'=' {
+            let key = &out[key_start..key_end];
+            if is_secret_param_key(key) {
+                let val_start = key_end + 1;
+                let val_end = out[val_start..]
+                    .find(|c: char| matches!(c, '&' | ';' | '#' | ')') || c.is_ascii_whitespace())
+                    .map_or(out.len(), |rel| val_start + rel);
+                if val_start < val_end && &out[val_start..val_end] != "***" {
+                    out.replace_range(val_start..val_end, "***");
+                    redacted = true;
+                    scan_from = val_start + 3;
+                    continue;
+                }
+            }
+        }
+        scan_from = key_start;
     }
 
-    out
+    (out, redacted)
+}
+
+/// Redacts inline passwords in JDBC/datasource URLs.
+pub fn sanitize_datasource_url(url: &str) -> String {
+    sanitize_datasource_url_with_flag(url).0
 }
 
 #[derive(Debug, Clone, Default)]

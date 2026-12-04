@@ -2965,4 +2965,87 @@ mod tests {
         assert!(!snap_raw.contains("INLINE_AUTH_SECRET"), "leaked auth password in view snapshot");
         assert!(!snap_raw.contains("datasourcePassword"), "serialized datasourcePassword in view snapshot");
     }
+
+    #[test]
+    fn mcp_context_redacts_oracle_and_jdbc_url_credentials() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/src/main/resources/application.properties",
+            "spring.datasource.url=jdbc:oracle:thin:demo/ORACLE_FAKE_SECRET@localhost:1521:xe\nspring.datasource.username=demo\n",
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // Public MCP entry point must mask Oracle inline user/password@host credentials.
+        let ctx_raw = plugin.call("get_mybatis_context", "{}", &inv).unwrap();
+        assert!(!ctx_raw.contains("ORACLE_FAKE_SECRET"), "leaked Oracle password in MCP context: {ctx_raw}");
+        assert!(!ctx_raw.contains("datasourcePassword"), "serialized datasourcePassword in Oracle context: {ctx_raw}");
+        let ctx_json: Value = serde_json::from_str(&ctx_raw).unwrap();
+        assert_eq!(
+            ctx_json["config"]["datasourceUrl"],
+            "jdbc:oracle:thin:demo/***@localhost:1521:xe"
+        );
+        assert_eq!(ctx_json["config"]["datasourceUser"], "demo");
+        assert_eq!(ctx_json["config"]["hasDatasourcePassword"], true);
+
+        // Public View snapshot RPC must also mask Oracle credentials.
+        let snap_msg = json!({ "op": "rpc", "id": 2, "method": "getSnapshot", "params": {} }).to_string();
+        plugin
+            .handle("mybatis-pro", ViewEvent::Message(snap_msg), &inv)
+            .unwrap();
+        let (_, snap_raw) = mock.view_messages().last().cloned().unwrap();
+        assert!(!snap_raw.contains("ORACLE_FAKE_SECRET"), "leaked Oracle password in view snapshot");
+
+        // Coverage across Oracle EasyConnect / TNS / OCI and SQL Server / H2 / DB2 URL syntaxes.
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:oracle:thin:demo/ORACLE_FAKE_SECRET@//localhost:1521/orclpdb1?sslKeyStorePassword=KS_SECRET"
+            ),
+            (
+                "jdbc:oracle:thin:demo/***@//localhost:1521/orclpdb1?sslKeyStorePassword=***".into(),
+                true
+            )
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:oracle:thin:demo/ORACLE_FAKE_SECRET@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521)))"
+            ),
+            (
+                "jdbc:oracle:thin:demo/***@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521)))".into(),
+                true
+            )
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag("jdbc:oracle:oci:demo/ORACLE_FAKE_SECRET@my_tns"),
+            ("jdbc:oracle:oci:demo/***@my_tns".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag("jdbc:oracle:thin:@//demo:ORACLE_AUTH_SECRET@localhost:1521/orcl"),
+            ("jdbc:oracle:thin:@//demo:***@localhost:1521/orcl".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag("jdbc:oracle:thin:@localhost:1521:xe"),
+            ("jdbc:oracle:thin:@localhost:1521:xe".into(), false)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:sqlserver://localhost:1433;databaseName=app;user=sa;pwd=MSSQL_SECRET"
+            ),
+            (
+                "jdbc:sqlserver://localhost:1433;databaseName=app;user=sa;pwd=***".into(),
+                true
+            )
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag("jdbc:h2:mem:test;USER=sa;PASSWORD=H2_SECRET"),
+            ("jdbc:h2:mem:test;USER=sa;PASSWORD=***".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag("jdbc:db2://host:50000/db:password=DB2_SECRET;user=u;"),
+            ("jdbc:db2://host:50000/db:password=***;user=u;".into(), true)
+        );
+    }
 }
