@@ -1,6 +1,6 @@
 use openidea_plugin::Range;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -681,51 +681,236 @@ pub struct MyBatisProjectModel {
     pub synced_pasted_version: u64,
     pub detected_frameworks: Vec<String>,
     pub lookup_dirty: bool,
-    pub mappers_by_fqn: BTreeMap<String, Vec<MapperInterface>>,
-    pub xml_by_namespace: BTreeMap<String, Vec<XmlMapper>>,
-    pub entities_by_fqn: BTreeMap<String, EntityClass>,
-    pub entities_by_simple: BTreeMap<String, Vec<EntityClass>>,
+    pub config_dirty: bool,
+    pub mapper_paths_by_fqn: BTreeMap<String, BTreeSet<String>>,
+    pub mapper_paths_by_simple: BTreeMap<String, BTreeSet<String>>,
+    pub xml_paths_by_namespace: BTreeMap<String, BTreeSet<String>>,
+    pub entity_paths_by_fqn: BTreeMap<String, BTreeSet<String>>,
+    pub entity_paths_by_simple: BTreeMap<String, BTreeSet<String>>,
+    pub entity_fqn_by_alias: BTreeMap<String, String>,
+    pub raw_source_count: usize,
+    pub mapper_total: usize,
+    pub xml_total: usize,
+    pub attempted_counterparts: BTreeSet<String>,
     pub tables_by_name: BTreeMap<String, DdlTable>,
     pub merged_config: MyBatisConfig,
 }
 
 impl MyBatisProjectModel {
-    pub fn ensure_lookup(&mut self) {
-        if !self.lookup_dirty {
+    fn index_file_paths(&mut self, path: &str, facts: &FileFacts) {
+        if facts.raw_source.is_some() {
+            self.raw_source_count += 1;
+        }
+        self.mapper_total += facts.mappers.len();
+        for mapper in &facts.mappers {
+            self.mapper_paths_by_fqn
+                .entry(mapper.fqn.clone())
+                .or_default()
+                .insert(path.to_owned());
+            self.mapper_paths_by_simple
+                .entry(mapper.simple_name.clone())
+                .or_default()
+                .insert(path.to_owned());
+        }
+        if let Some(xml) = &facts.xml_mapper {
+            self.xml_total += 1;
+            self.xml_paths_by_namespace
+                .entry(xml.namespace.clone())
+                .or_default()
+                .insert(path.to_owned());
+        }
+        for entity in &facts.entities {
+            self.entity_paths_by_fqn
+                .entry(entity.fqn.clone())
+                .or_default()
+                .insert(path.to_owned());
+            self.entity_paths_by_simple
+                .entry(entity.simple_name.clone())
+                .or_default()
+                .insert(path.to_owned());
+            if let Some(alias) = &entity.type_alias
+                && !alias.is_empty()
+            {
+                self.entity_fqn_by_alias
+                    .insert(alias.clone(), entity.fqn.clone());
+            }
+        }
+    }
+
+    fn unindex_file_paths(&mut self, path: &str, facts: &FileFacts) {
+        if facts.raw_source.is_some() {
+            self.raw_source_count = self.raw_source_count.saturating_sub(1);
+        }
+        self.mapper_total = self.mapper_total.saturating_sub(facts.mappers.len());
+        for mapper in &facts.mappers {
+            if let Some(set) = self.mapper_paths_by_fqn.get_mut(&mapper.fqn) {
+                set.remove(path);
+                if set.is_empty() {
+                    self.mapper_paths_by_fqn.remove(&mapper.fqn);
+                }
+            }
+            if let Some(set) = self.mapper_paths_by_simple.get_mut(&mapper.simple_name) {
+                set.remove(path);
+                if set.is_empty() {
+                    self.mapper_paths_by_simple.remove(&mapper.simple_name);
+                }
+            }
+        }
+        if let Some(xml) = &facts.xml_mapper {
+            self.xml_total = self.xml_total.saturating_sub(1);
+            if let Some(set) = self.xml_paths_by_namespace.get_mut(&xml.namespace) {
+                set.remove(path);
+                if set.is_empty() {
+                    self.xml_paths_by_namespace.remove(&xml.namespace);
+                }
+            }
+        }
+        for entity in &facts.entities {
+            if let Some(set) = self.entity_paths_by_fqn.get_mut(&entity.fqn) {
+                set.remove(path);
+                if set.is_empty() {
+                    self.entity_paths_by_fqn.remove(&entity.fqn);
+                }
+            }
+            if let Some(set) = self.entity_paths_by_simple.get_mut(&entity.simple_name) {
+                set.remove(path);
+                if set.is_empty() {
+                    self.entity_paths_by_simple.remove(&entity.simple_name);
+                }
+            }
+            if let Some(alias) = &entity.type_alias
+                && !alias.is_empty()
+                && self.entity_fqn_by_alias.get(alias).map(String::as_str) == Some(entity.fqn.as_str())
+            {
+                self.entity_fqn_by_alias.remove(alias);
+            }
+        }
+    }
+
+    pub fn upsert_file(&mut self, path: String, facts: FileFacts) {
+        let mut table_relevant = !facts.ddl_tables.is_empty()
+            || !facts.entities.is_empty()
+            || !facts.mappers.is_empty()
+            || facts.xml_mapper.is_some();
+        let mut config_relevant = facts.mybatis_config.is_some()
+            || !facts.mapper_scan_packages.is_empty()
+            || facts.entities.iter().any(|e| e.type_alias.is_some());
+
+        if let Some(prev) = self.files.remove(&path) {
+            table_relevant |= !prev.ddl_tables.is_empty()
+                || !prev.entities.is_empty()
+                || !prev.mappers.is_empty()
+                || prev.xml_mapper.is_some();
+            config_relevant |= prev.mybatis_config.is_some()
+                || !prev.mapper_scan_packages.is_empty()
+                || prev.entities.iter().any(|e| e.type_alias.is_some());
+            self.unindex_file_paths(&path, &prev);
+        }
+        self.index_file_paths(&path, &facts);
+        self.files.insert(path, facts);
+        if table_relevant {
+            self.lookup_dirty = true;
+        }
+        if config_relevant {
+            self.config_dirty = true;
+            self.lookup_dirty = true;
+        }
+    }
+
+    pub fn remove_file(&mut self, path: &str) -> bool {
+        let Some(prev) = self.files.remove(path) else {
+            return false;
+        };
+        let table_relevant = !prev.ddl_tables.is_empty()
+            || !prev.entities.is_empty()
+            || !prev.mappers.is_empty()
+            || prev.xml_mapper.is_some();
+        let config_relevant = prev.mybatis_config.is_some()
+            || !prev.mapper_scan_packages.is_empty()
+            || prev.entities.iter().any(|e| e.type_alias.is_some());
+        self.unindex_file_paths(path, &prev);
+        if table_relevant {
+            self.lookup_dirty = true;
+        }
+        if config_relevant {
+            self.config_dirty = true;
+            self.lookup_dirty = true;
+        }
+        true
+    }
+
+    pub fn file_mappers(&self, path: &str) -> &[MapperInterface] {
+        self.files.get(path).map_or(&[], |f| f.mappers.as_slice())
+    }
+
+    pub fn file_xml(&self, path: &str) -> Option<&XmlMapper> {
+        self.files.get(path).and_then(|f| f.xml_mapper.as_ref())
+    }
+
+    pub fn file_entities(&self, path: &str) -> &[EntityClass] {
+        self.files.get(path).map_or(&[], |f| f.entities.as_slice())
+    }
+
+    pub fn mapper_count(&self) -> usize {
+        self.mapper_total
+    }
+
+    pub fn xml_count(&self) -> usize {
+        self.xml_total
+    }
+
+    pub fn has_any_mapper(&self) -> bool {
+        self.mapper_total > 0
+    }
+
+    pub fn mappers_for_fqn(&self, fqn: &str) -> Vec<&MapperInterface> {
+        let Some(paths) = self.mapper_paths_by_fqn.get(fqn) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|f| f.mappers.iter().filter(|m| m.fqn == fqn))
+            .collect()
+    }
+
+    pub fn mappers_for_name(&self, name_or_fqn: &str) -> Vec<&MapperInterface> {
+        let by_fqn = self.mappers_for_fqn(name_or_fqn);
+        if !by_fqn.is_empty() {
+            return by_fqn;
+        }
+        let simple = crate::text_util::simple_name(name_or_fqn);
+        let Some(paths) = self.mapper_paths_by_simple.get(simple) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter_map(|p| self.files.get(p))
+            .flat_map(|f| {
+                f.mappers
+                    .iter()
+                    .filter(move |m| m.simple_name == simple || m.fqn == name_or_fqn)
+            })
+            .collect()
+    }
+
+    pub fn xmls_for_namespace(&self, ns: &str) -> Vec<&XmlMapper> {
+        let Some(paths) = self.xml_paths_by_namespace.get(ns) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter_map(|p| self.files.get(p).and_then(|f| f.xml_mapper.as_ref()))
+            .filter(|x| x.namespace == ns)
+            .collect()
+    }
+
+    pub fn ensure_config(&mut self) {
+        if !self.config_dirty {
             return;
         }
-        self.mappers_by_fqn.clear();
-        self.xml_by_namespace.clear();
-        self.entities_by_fqn.clear();
-        self.entities_by_simple.clear();
-        self.tables_by_name.clear();
         self.merged_config = MyBatisConfig::default();
-
         for facts in self.files.values() {
-            for mapper in &facts.mappers {
-                self.mappers_by_fqn
-                    .entry(mapper.fqn.clone())
-                    .or_default()
-                    .push(mapper.clone());
-            }
-            if let Some(xml) = &facts.xml_mapper {
-                self.xml_by_namespace
-                    .entry(xml.namespace.clone())
-                    .or_default()
-                    .push(xml.clone());
-            }
-            for entity in &facts.entities {
-                self.entities_by_fqn
-                    .insert(entity.fqn.clone(), entity.clone());
-                self.entities_by_simple
-                    .entry(entity.simple_name.clone())
-                    .or_default()
-                    .push(entity.clone());
-            }
-            for table in &facts.ddl_tables {
-                self.tables_by_name
-                    .insert(table.name.to_ascii_lowercase(), table.clone());
-            }
             for pkg in &facts.mapper_scan_packages {
                 if !self.merged_config.mapper_scan_packages.contains(pkg) {
                     self.merged_config.mapper_scan_packages.push(pkg.clone());
@@ -759,37 +944,46 @@ impl MyBatisProjectModel {
                 }
             }
         }
+        for (alias, fqn) in &self.entity_fqn_by_alias {
+            self.merged_config
+                .type_aliases
+                .entry(alias.clone())
+                .or_insert_with(|| fqn.clone());
+        }
+        self.config_dirty = false;
+    }
+
+    pub fn ensure_lookup(&mut self) {
+        self.ensure_config();
+        if !self.lookup_dirty {
+            return;
+        }
+        self.tables_by_name.clear();
+
+        for facts in self.files.values() {
+            for table in &facts.ddl_tables {
+                self.tables_by_name
+                    .insert(table.name.to_ascii_lowercase(), table.clone());
+            }
+        }
         for (k, t) in &self.pasted_tables {
             self.tables_by_name.insert(k.to_ascii_lowercase(), t.clone());
-        }
-        // Register @Alias type aliases from indexed entities.
-        for entity in self.entities_by_fqn.values() {
-            if let Some(alias) = &entity.type_alias
-                && !alias.is_empty()
-            {
-                self.merged_config
-                    .type_aliases
-                    .entry(alias.clone())
-                    .or_insert_with(|| entity.fqn.clone());
-            }
         }
         // Synthesize fallback DDL tables from entities whose table_name has no SQL/DB DDL.
         // Cap synthesized tables and prioritize entities referenced by Mappers or XMLs so large monorepos stay bounded.
         const MAX_SYNTH_TABLES: usize = 500;
         let referenced_names: std::collections::HashSet<String> = self
-            .mappers_by_fqn
+            .files
             .values()
-            .flatten()
-            .filter_map(|m| {
-                m.entity_type
-                    .as_deref()
-                    .map(|et| crate::text_util::simple_name(et).to_ascii_lowercase())
-            })
-            .chain(
-                self.xml_by_namespace
-                    .values()
-                    .flatten()
-                    .flat_map(|x| {
+            .flat_map(|f| {
+                f.mappers
+                    .iter()
+                    .filter_map(|m| {
+                        m.entity_type
+                            .as_deref()
+                            .map(|et| crate::text_util::simple_name(et).to_ascii_lowercase())
+                    })
+                    .chain(f.xml_mapper.iter().flat_map(|x| {
                         x.result_maps
                             .iter()
                             .map(|r| crate::text_util::simple_name(&r.type_name).to_ascii_lowercase())
@@ -797,18 +991,22 @@ impl MyBatisProjectModel {
                                 x.statements
                                     .iter()
                                     .filter_map(|s| s.result_type.as_deref())
-                                    .map(|rt| crate::text_util::simple_name(rt).to_ascii_lowercase()),
+                                    .map(|rt| {
+                                        crate::text_util::simple_name(rt).to_ascii_lowercase()
+                                    }),
                             )
-                    }),
-            )
+                    }))
+            })
             .collect();
-        let mut prioritized_entities: Vec<EntityClass> = Vec::with_capacity(self.entities_by_fqn.len());
-        let mut secondary_entities: Vec<EntityClass> = Vec::new();
-        for e in self.entities_by_fqn.values() {
-            if referenced_names.contains(&e.simple_name.to_ascii_lowercase()) {
-                prioritized_entities.push(e.clone());
-            } else {
-                secondary_entities.push(e.clone());
+        let mut prioritized_entities: Vec<&EntityClass> = Vec::new();
+        let mut secondary_entities: Vec<&EntityClass> = Vec::new();
+        for f in self.files.values() {
+            for e in &f.entities {
+                if referenced_names.contains(&e.simple_name.to_ascii_lowercase()) {
+                    prioritized_entities.push(e);
+                } else {
+                    secondary_entities.push(e);
+                }
             }
         }
         prioritized_entities.extend(secondary_entities);
@@ -822,10 +1020,11 @@ impl MyBatisProjectModel {
             if key.is_empty() || self.tables_by_name.contains_key(&key) {
                 continue;
             }
-            let all_fields = collect_entity_fields_from_maps(
+            let all_fields = collect_entity_fields_from_index(
                 entity,
-                &self.entities_by_fqn,
-                &self.entities_by_simple,
+                &self.files,
+                &self.entity_paths_by_fqn,
+                &self.entity_paths_by_simple,
             );
             let mut columns = Vec::new();
             let mut primary_keys = Vec::new();
@@ -871,50 +1070,89 @@ impl MyBatisProjectModel {
         self.lookup_dirty = false;
     }
 
+    pub fn entity_by_fqn(&self, fqn: &str) -> Option<&EntityClass> {
+        let path = self.entity_paths_by_fqn.get(fqn)?.iter().next()?;
+        self.files
+            .get(path)?
+            .entities
+            .iter()
+            .find(|e| e.fqn == fqn)
+    }
+
+    pub fn resolve_entity_ref(&self, name_or_fqn: &str) -> Option<&EntityClass> {
+        let clean = name_or_fqn.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(e) = self.entity_by_fqn(clean) {
+            return Some(e);
+        }
+        if let Some(alias_target) = self
+            .entity_fqn_by_alias
+            .get(clean)
+            .or_else(|| self.merged_config.type_aliases.get(clean))
+            && let Some(e) = self.entity_by_fqn(alias_target)
+        {
+            return Some(e);
+        }
+        let simple = clean.rsplit('.').next().unwrap_or(clean);
+        let path = self.entity_paths_by_simple.get(simple)?.iter().next()?;
+        self.files
+            .get(path)?
+            .entities
+            .iter()
+            .find(|e| e.simple_name == simple)
+    }
+
     /// Returns all fields of `entity` including inherited fields along `super_class`, deduplicated child-first.
     pub fn all_entity_fields(&mut self, entity: &EntityClass) -> Vec<EntityField> {
-        self.ensure_lookup();
-        collect_entity_fields_from_maps(entity, &self.entities_by_fqn, &self.entities_by_simple)
+        collect_entity_fields_from_index(
+            entity,
+            &self.files,
+            &self.entity_paths_by_fqn,
+            &self.entity_paths_by_simple,
+        )
     }
 
     pub fn resolve_entity(&mut self, name_or_fqn: &str) -> Option<EntityClass> {
-        self.ensure_lookup();
-        let clean = name_or_fqn.trim();
-        if let Some(e) = self.entities_by_fqn.get(clean) {
-            return Some(e.clone());
-        }
-        if let Some(alias_target) = self.merged_config.type_aliases.get(clean)
-            && let Some(e) = self.entities_by_fqn.get(alias_target)
-        {
-            return Some(e.clone());
-        }
-        let simple = clean.rsplit('.').next().unwrap_or(clean);
-        self.entities_by_simple
-            .get(simple)
-            .and_then(|list| list.first())
-            .cloned()
+        self.ensure_config();
+        self.resolve_entity_ref(name_or_fqn).cloned()
     }
 
     pub fn resolve_table(&mut self, table_name: &str) -> Option<DdlTable> {
+        let key = table_name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if !self.lookup_dirty {
+            return self.tables_by_name.get(&key).cloned();
+        }
+        if let Some(t) = self.pasted_tables.get(&key) {
+            return Some(t.clone());
+        }
         self.ensure_lookup();
-        self.tables_by_name
-            .get(&table_name.trim().to_ascii_lowercase())
-            .cloned()
+        self.tables_by_name.get(&key).cloned()
     }
 
     pub fn all_mappers(&mut self) -> Vec<MapperInterface> {
-        self.ensure_lookup();
-        self.mappers_by_fqn.values().flatten().cloned().collect()
+        self.files
+            .values()
+            .flat_map(|f| f.mappers.iter().cloned())
+            .collect()
     }
 
     pub fn all_xmls(&mut self) -> Vec<XmlMapper> {
-        self.ensure_lookup();
-        self.xml_by_namespace.values().flatten().cloned().collect()
+        self.files
+            .values()
+            .filter_map(|f| f.xml_mapper.clone())
+            .collect()
     }
 
     pub fn all_entities(&mut self) -> Vec<EntityClass> {
-        self.ensure_lookup();
-        self.entities_by_fqn.values().cloned().collect()
+        self.files
+            .values()
+            .flat_map(|f| f.entities.iter().cloned())
+            .collect()
     }
 
     pub fn all_tables(&mut self) -> Vec<DdlTable> {
@@ -927,10 +1165,50 @@ impl MyBatisProjectModel {
     }
 }
 
-fn collect_entity_fields_from_maps(
+fn find_entity_in_index<'a>(
+    files: &'a BTreeMap<String, FileFacts>,
+    paths_by_fqn: &BTreeMap<String, BTreeSet<String>>,
+    paths_by_simple: &BTreeMap<String, BTreeSet<String>>,
+    cls: &EntityClass,
+    super_name: &str,
+) -> Option<&'a EntityClass> {
+    let clean = super_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(path) = paths_by_fqn.get(clean).and_then(|s| s.iter().next())
+        && let Some(found) = files
+            .get(path)
+            .and_then(|f| f.entities.iter().find(|e| e.fqn == clean))
+    {
+        return Some(found);
+    }
+    let same_pkg = if cls.package.is_empty() {
+        clean.to_string()
+    } else {
+        format!("{}.{}", cls.package, clean)
+    };
+    if let Some(path) = paths_by_fqn.get(&same_pkg).and_then(|s| s.iter().next())
+        && let Some(found) = files
+            .get(path)
+            .and_then(|f| f.entities.iter().find(|e| e.fqn == same_pkg))
+    {
+        return Some(found);
+    }
+    let simple = clean.rsplit('.').next().unwrap_or(clean);
+    let path = paths_by_simple.get(simple)?.iter().next()?;
+    files
+        .get(path)?
+        .entities
+        .iter()
+        .find(|e| e.simple_name == simple)
+}
+
+fn collect_entity_fields_from_index(
     root: &EntityClass,
-    by_fqn: &BTreeMap<String, EntityClass>,
-    by_simple: &BTreeMap<String, Vec<EntityClass>>,
+    files: &BTreeMap<String, FileFacts>,
+    paths_by_fqn: &BTreeMap<String, BTreeSet<String>>,
+    paths_by_simple: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<EntityField> {
     let mut out = Vec::new();
     let mut seen_fields = std::collections::HashSet::new();
@@ -947,23 +1225,7 @@ fn collect_entity_fields_from_maps(
             }
         }
         current = cls.super_class.as_deref().and_then(|sc| {
-            let clean = sc.trim();
-            if clean.is_empty() {
-                return None;
-            }
-            if let Some(found) = by_fqn.get(clean) {
-                return Some(found);
-            }
-            let same_pkg = if cls.package.is_empty() {
-                clean.to_string()
-            } else {
-                format!("{}.{}", cls.package, clean)
-            };
-            if let Some(found) = by_fqn.get(&same_pkg) {
-                return Some(found);
-            }
-            let simple = clean.rsplit('.').next().unwrap_or(clean);
-            by_simple.get(simple).and_then(|list| list.first())
+            find_entity_in_index(files, paths_by_fqn, paths_by_simple, cls, sc)
         });
     }
 

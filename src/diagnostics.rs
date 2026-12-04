@@ -11,7 +11,12 @@ pub fn inspect_project(
     model: &mut MyBatisProjectModel,
     only_path: Option<&str>,
 ) -> Vec<InspectionItem> {
-    model.ensure_lookup();
+    model.ensure_config();
+    if let Some(p) = only_path
+        && !model.files.contains_key(p)
+    {
+        return Vec::new();
+    }
     let warn_dollar = host::setting_bool("warnDollarInjection").unwrap_or(true);
     let map_underscore = model
         .merged_config
@@ -20,19 +25,23 @@ pub fn inspect_project(
         .unwrap_or(true);
 
     let mut items = Vec::new();
-    let mappers = model.all_mappers();
-    let xmls = model.all_xmls();
+    let mappers = if let Some(p) = only_path {
+        model.file_mappers(p).to_vec()
+    } else {
+        model.all_mappers()
+    };
+    let xmls = if let Some(p) = only_path {
+        model.file_xml(p).cloned().into_iter().collect()
+    } else {
+        model.all_xmls()
+    };
 
     // 1. Inspect Mapper interfaces (Java / Kotlin)
     for mapper in &mappers {
-        if let Some(p) = only_path
-            && mapper.path != p
-        {
-            continue;
-        }
-        let matching_xmls: Vec<_> = xmls
-            .iter()
-            .filter(|x| x.namespace == mapper.fqn)
+        let matching_xmls: Vec<_> = model
+            .xmls_for_namespace(&mapper.fqn)
+            .into_iter()
+            .cloned()
             .collect();
 
         // MB017: Missing @Mapper and outside @MapperScan packages
@@ -124,18 +133,14 @@ pub fn inspect_project(
 
     // 2. Inspect XML Mappers
     for xml in &xmls {
-        if let Some(p) = only_path
-            && xml.path != p
-        {
-            continue;
-        }
-        let matching_mappers: Vec<_> = mappers
-            .iter()
-            .filter(|m| m.fqn == xml.namespace)
+        let matching_mappers: Vec<_> = model
+            .mappers_for_fqn(&xml.namespace)
+            .into_iter()
+            .cloned()
             .collect();
 
         // MB004: Unresolved namespace
-        if matching_mappers.is_empty() && !mappers.is_empty() {
+        if matching_mappers.is_empty() && model.has_any_mapper() {
             items.push(InspectionItem {
                 path: xml.path.clone(),
                 line: xml.namespace_range.start.line,
@@ -188,8 +193,10 @@ pub fn inspect_project(
             // MB008: Unresolved <include refid="...">
             for inc in &stmt.includes {
                 let resolved = if let Some((ins, iid)) = inc.refid.rsplit_once('.') {
-                    xmls.iter()
-                        .any(|x| x.namespace == ins && x.sql_fragments.iter().any(|f| f.id == iid))
+                    model
+                        .xmls_for_namespace(ins)
+                        .into_iter()
+                        .any(|x| x.sql_fragments.iter().any(|f| f.id == iid))
                 } else {
                     xml.sql_fragments.iter().any(|f| f.id == inc.refid)
                 };
@@ -208,8 +215,10 @@ pub fn inspect_project(
             // MB009: Unresolved resultMap reference
             if let (Some(rm_ref), Some(rm_range)) = (&stmt.result_map, stmt.result_map_range) {
                 let resolved = if let Some((rns, rid)) = rm_ref.rsplit_once('.') {
-                    xmls.iter()
-                        .any(|x| x.namespace == rns && x.result_maps.iter().any(|r| r.id == rid))
+                    model
+                        .xmls_for_namespace(rns)
+                        .into_iter()
+                        .any(|x| x.result_maps.iter().any(|r| r.id == rid))
                 } else {
                     xml.result_maps.iter().any(|r| r.id == *rm_ref)
                 };
@@ -479,7 +488,7 @@ pub fn inspect_project(
         }
 
         // MB016: Unused XML mapper file (no matching Mapper interface and no cross-XML references)
-        if matching_mappers.is_empty() && !is_xml_namespace_referenced(xml, &xmls) {
+        if matching_mappers.is_empty() && !is_xml_namespace_referenced(xml, model) {
             items.push(InspectionItem {
                 path: xml.path.clone(),
                 line: xml.namespace_range.start.line,
@@ -495,12 +504,12 @@ pub fn inspect_project(
     }
 
     // MB014: MyBatis-Plus entity field vs DDL column check
-    for entity in model.all_entities() {
-        if let Some(p) = only_path
-            && entity.path != p
-        {
-            continue;
-        }
+    let entities = if let Some(p) = only_path {
+        model.file_entities(p).to_vec()
+    } else {
+        model.all_entities()
+    };
+    for entity in entities {
         if let Some(tbl) = model.resolve_table(&entity.table_name) {
             for field in entity.fields.iter().filter(|f| f.exist) {
                 let expected_col = if field.explicit_column || map_underscore {
@@ -530,16 +539,23 @@ pub fn inspect_project(
     }
 
     // MB018: MyBatis-Plus / MyBatis-Flex QueryWrapper/UpdateWrapper column string validation
-    let wrapper_sources: Vec<(String, String)> = model
-        .files
-        .iter()
-        .filter(|(p, f)| {
-            (only_path.is_none() || only_path == Some(p.as_str()))
-                && (f.language == "java" || f.language == "kotlin")
-                && f.raw_source.is_some()
-        })
-        .filter_map(|(p, f)| f.raw_source.as_ref().map(|s| (p.clone(), s.clone())))
-        .collect();
+    let wrapper_sources: Vec<(String, String)> = if let Some(p) = only_path {
+        model
+            .files
+            .get(p)
+            .filter(|f| (f.language == "java" || f.language == "kotlin") && f.raw_source.is_some())
+            .and_then(|f| f.raw_source.as_ref().map(|s| vec![(p.to_owned(), s.clone())]))
+            .unwrap_or_default()
+    } else {
+        model
+            .files
+            .iter()
+            .filter(|(_, f)| {
+                (f.language == "java" || f.language == "kotlin") && f.raw_source.is_some()
+            })
+            .filter_map(|(p, f)| f.raw_source.as_ref().map(|s| (p.clone(), s.clone())))
+            .collect()
+    };
     for (src_path, src_text) in wrapper_sources {
         inspect_query_wrapper_columns(model, &src_path, &src_text, &mut items);
     }
@@ -549,29 +565,34 @@ pub fn inspect_project(
 
 fn is_xml_namespace_referenced(
     xml: &crate::model::XmlMapper,
-    xmls: &[crate::model::XmlMapper],
+    model: &MyBatisProjectModel,
 ) -> bool {
     let ns_prefix = format!("{}.", xml.namespace);
-    xmls.iter().filter(|other| other.path != xml.path).any(|other| {
-        other.statements.iter().any(|s| {
-            s.includes.iter().any(|inc| inc.refid.starts_with(&ns_prefix))
-                || s.result_map
-                    .as_deref()
-                    .is_some_and(|rm| rm.starts_with(&ns_prefix))
-        }) || other.result_maps.iter().any(|rm| {
-            rm.extends
-                .as_deref()
-                .is_some_and(|ext| ext.starts_with(&ns_prefix))
-                || rm.nested.iter().any(|n| {
-                    n.select
+    model
+        .files
+        .values()
+        .filter_map(|f| f.xml_mapper.as_ref())
+        .filter(|other| other.path != xml.path)
+        .any(|other| {
+            other.statements.iter().any(|s| {
+                s.includes.iter().any(|inc| inc.refid.starts_with(&ns_prefix))
+                    || s.result_map
                         .as_deref()
-                        .is_some_and(|sel| sel.starts_with(&ns_prefix))
-                        || n.result_map
+                        .is_some_and(|rm| rm.starts_with(&ns_prefix))
+            }) || other.result_maps.iter().any(|rm| {
+                rm.extends
+                    .as_deref()
+                    .is_some_and(|ext| ext.starts_with(&ns_prefix))
+                    || rm.nested.iter().any(|n| {
+                        n.select
                             .as_deref()
-                            .is_some_and(|rm_ref| rm_ref.starts_with(&ns_prefix))
-                })
+                            .is_some_and(|sel| sel.starts_with(&ns_prefix))
+                            || n.result_map
+                                .as_deref()
+                                .is_some_and(|rm_ref| rm_ref.starts_with(&ns_prefix))
+                    })
+            })
         })
-    })
 }
 
 fn check_key_property(

@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_SCAN_FILES_PER_GLOB: u32 = 1_500;
 const MAX_TOTAL_SCAN_FILES: usize = 3_000;
 const MAX_SCAN_FILE_BYTES: usize = 512 * 1024;
-const AUTO_TASK_THRESHOLD: usize = 25;
 const MAX_CACHED_FILES: usize = 3_000;
 const MAX_RAW_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_RAW_SOURCES: usize = 200;
@@ -219,6 +218,34 @@ fn classify_navigation_doc(path: &str, lang: &str, text: &str) -> NavDocKind {
     }
 }
 
+pub fn is_provider_relevant(path: &str, language: &str, text: &str) -> bool {
+    if !should_index_path(path) || text.len() > MAX_SCAN_FILE_BYTES {
+        return false;
+    }
+    match language {
+        "xml" => {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if file.eq_ignore_ascii_case("pom.xml")
+                || starts_with_ascii_ci(file, b"logback")
+                || starts_with_ascii_ci(file, b"log4j")
+            {
+                return false;
+            }
+            text.contains("<mapper") || text.contains("<configuration")
+        }
+        "java" | "kotlin" => {
+            classify_navigation_doc(path, language, text) != NavDocKind::Skip
+                || text.contains("QueryWrapper")
+                || text.contains("UpdateWrapper")
+                || text.contains("Wrappers.")
+                || text.contains("@MapperScan")
+        }
+        "sql" => contains_ascii_ci(text, b"CREATE TABLE") || contains_ascii_ci(text, b"ALTER TABLE"),
+        "yaml" | "properties" => text.contains("mybatis") || text.contains("datasource"),
+        _ => false,
+    }
+}
+
 pub fn prefilter_relevant(language: &str, text: &str) -> bool {
     if text.len() > MAX_SCAN_FILE_BYTES {
         return false;
@@ -246,10 +273,7 @@ pub fn prefilter_relevant(language: &str, text: &str) -> bool {
                 || text.contains("data class ")
                 || text.contains("record ")
         }
-        "sql" => {
-            let up = text.to_ascii_uppercase();
-            up.contains("CREATE TABLE") || up.contains("ALTER TABLE")
-        }
+        "sql" => contains_ascii_ci(text, b"CREATE TABLE") || contains_ascii_ci(text, b"ALTER TABLE"),
         "yaml" | "properties" => {
             text.contains("mybatis") || text.contains("datasource")
         }
@@ -321,22 +345,17 @@ impl ProjectCache {
     pub fn insert_file_facts(&mut self, root: &str, path: &str, hash: u64, mut facts: FileFacts) {
         let model = self.get_or_init(root);
         if facts.is_empty() {
-            let removed = model.files.remove(path).is_some();
-            model.file_hashes.remove(path);
-            if removed {
-                model.lookup_dirty = true;
+            model.remove_file(path);
+            if model.file_hashes.contains_key(path) || model.file_hashes.len() < MAX_CACHED_FILES * 2
+            {
+                model.file_hashes.insert(path.to_owned(), hash);
             }
             return;
         }
-        if facts.raw_source.is_some() {
-            let raw_count = model
-                .files
-                .iter()
-                .filter(|(p, f)| p.as_str() != path && f.raw_source.is_some())
-                .count();
-            if raw_count >= MAX_RAW_SOURCES {
-                facts.raw_source = None;
-            }
+        let prev_had_raw = model.files.get(path).is_some_and(|f| f.raw_source.is_some());
+        if facts.raw_source.is_some() && !prev_had_raw && model.raw_source_count >= MAX_RAW_SOURCES
+        {
+            facts.raw_source = None;
         }
         let is_core = !facts.mappers.is_empty()
             || facts.xml_mapper.is_some()
@@ -345,9 +364,8 @@ impl ProjectCache {
         if !model.files.contains_key(path) && model.files.len() >= MAX_CACHED_FILES && !is_core {
             return;
         }
-        model.files.insert(path.to_owned(), facts);
+        model.upsert_file(path.to_owned(), facts);
         model.file_hashes.insert(path.to_owned(), hash);
-        model.lookup_dirty = true;
     }
 
     pub fn update_file_lazy(&mut self, root: &str, path: &str, language: &str, text: &str) {
@@ -357,7 +375,6 @@ impl ProjectCache {
         let hash = content_hash(text);
         if let Some(model) = self.projects.get(root)
             && model.file_hashes.get(path) == Some(&hash)
-            && model.files.contains_key(path)
         {
             return;
         }
@@ -367,21 +384,23 @@ impl ProjectCache {
 
     pub fn invalidate_file_path(&mut self, root: &str, path: &str) {
         if let Some(model) = self.projects.get_mut(root) {
-            model.files.remove(path);
+            model.remove_file(path);
             model.file_hashes.remove(path);
+            model.attempted_counterparts.remove(path);
             let clean_root = root.trim_end_matches('/');
             if let Some(rel) = path
                 .strip_prefix(clean_root)
                 .and_then(|s| s.strip_prefix('/'))
             {
-                model.files.remove(rel);
+                model.remove_file(rel);
                 model.file_hashes.remove(rel);
+                model.attempted_counterparts.remove(rel);
             } else if !clean_root.is_empty() && !path.starts_with('/') {
                 let abs = format!("{clean_root}/{path}");
-                model.files.remove(&abs);
+                model.remove_file(&abs);
                 model.file_hashes.remove(&abs);
+                model.attempted_counterparts.remove(&abs);
             }
-            model.lookup_dirty = true;
         }
     }
 
@@ -400,8 +419,131 @@ impl ProjectCache {
     }
 }
 
+/// Strictly O(1) counterpart hydration for editor provider calls:
+/// probes at most 4 deterministic file paths via `project.read_file` and never invokes
+/// `find_files` or `search_text`.
+pub fn hydrate_direct_counterpart(
+    cache: &mut ProjectCache,
+    project: &Project,
+    root: &str,
+    path: &str,
+) {
+    enum ProbeKind {
+        XmlCandidates(Vec<String>),
+        JvmCandidates(Vec<String>),
+    }
+
+    let probe = {
+        let model = cache.get_or_init(root);
+        if model.scanned
+            || model.attempted_counterparts.len() >= 1024
+            || model.attempted_counterparts.contains(path)
+        {
+            return;
+        }
+
+        let missing_xml_mapper = model
+            .file_mappers(path)
+            .iter()
+            .find(|m| !model.xml_paths_by_namespace.contains_key(&m.fqn))
+            .map(|m| m.simple_name.clone());
+
+        if let Some(simple) = missing_xml_mapper {
+            model.attempted_counterparts.insert(path.to_owned());
+            ProbeKind::XmlCandidates(build_xml_counterpart_candidates(path, &simple))
+        } else if let Some(xml) = model.file_xml(path)
+            && !xml.namespace.is_empty()
+            && !model.mapper_paths_by_fqn.contains_key(&xml.namespace)
+        {
+            let ns = xml.namespace.clone();
+            model.attempted_counterparts.insert(path.to_owned());
+            ProbeKind::JvmCandidates(build_jvm_counterpart_candidates(root, path, &ns))
+        } else {
+            return;
+        }
+    };
+
+    match probe {
+        ProbeKind::XmlCandidates(cands) => {
+            for cand in cands.into_iter().take(4) {
+                if let Ok(text) = project.read_file(&cand)
+                    && text.len() <= MAX_SCAN_FILE_BYTES
+                    && text.contains("<mapper")
+                {
+                    cache.update_file_lazy(root, &cand, "xml", &text);
+                    break;
+                }
+            }
+        }
+        ProbeKind::JvmCandidates(cands) => {
+            for cand in cands.into_iter().take(3) {
+                if let Ok(text) = project.read_file(&cand)
+                    && text.len() <= MAX_SCAN_FILE_BYTES
+                {
+                    let lang = detect_language_from_path(&cand);
+                    cache.update_file_lazy(root, &cand, lang, &text);
+                    if !cache.get_or_init(root).file_mappers(&cand).is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_xml_counterpart_candidates(mapper_path: &str, simple: &str) -> Vec<String> {
+    let mut cands = Vec::new();
+    for src_marker in ["/src/main/java/", "/src/main/kotlin/"] {
+        if let Some((mod_prefix, tail)) = mapper_path.split_once(src_marker) {
+            let tail_xml = tail
+                .strip_suffix(".java")
+                .or_else(|| tail.strip_suffix(".kt"))
+                .map(|s| format!("{s}.xml"))
+                .unwrap_or_else(|| format!("{tail}.xml"));
+            cands.push(format!("{mod_prefix}/src/main/resources/{tail_xml}"));
+            cands.push(format!("{mod_prefix}/src/main/resources/mapper/{simple}.xml"));
+            cands.push(format!("{mod_prefix}/src/main/resources/mappers/{simple}.xml"));
+            break;
+        }
+    }
+    if let Some((dir, _)) = mapper_path.rsplit_once(['/', '\\']) {
+        cands.push(format!("{dir}/{simple}.xml"));
+    } else {
+        cands.push(format!("{simple}.xml"));
+    }
+    cands.truncate(4);
+    cands
+}
+
+fn build_jvm_counterpart_candidates(root: &str, xml_path: &str, namespace: &str) -> Vec<String> {
+    let ns_rel = namespace.replace('.', "/");
+    let simple = simple_name(namespace);
+    let mut cands = Vec::new();
+    if let Some((mod_prefix, _)) = xml_path.split_once("/src/main/resources/") {
+        cands.push(format!("{mod_prefix}/src/main/java/{ns_rel}.java"));
+        cands.push(format!("{mod_prefix}/src/main/kotlin/{ns_rel}.kt"));
+    } else {
+        let clean_root = root.trim_end_matches('/');
+        if !clean_root.is_empty() && clean_root != "/" {
+            cands.push(format!("{clean_root}/src/main/java/{ns_rel}.java"));
+            cands.push(format!("{clean_root}/src/main/kotlin/{ns_rel}.kt"));
+        } else {
+            cands.push(format!("src/main/java/{ns_rel}.java"));
+            cands.push(format!("src/main/kotlin/{ns_rel}.kt"));
+        }
+    }
+    if let Some((dir, _)) = xml_path.rsplit_once(['/', '\\']) {
+        cands.push(format!("{dir}/{simple}.java"));
+    } else {
+        cands.push(format!("{simple}.java"));
+    }
+    cands.truncate(3);
+    cands
+}
+
 pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     let root = project.root().unwrap_or_else(|_| "/".to_owned());
+    let task = host::begin_task("Indexing MyBatis project", true);
     let mut paths: BTreeSet<String> = BTreeSet::new();
     let excludes: Vec<String> = vec![
         "**/target/**".into(),
@@ -422,10 +564,11 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         ("mybatis", &["**/*.yml", "**/*.yaml", "**/*.properties"], false, 200),
         ("CREATE TABLE", &["**/*.sql"], false, 300),
     ];
-    for &(pattern, include, case_sensitive, limit) in search_specs {
-        if paths.len() >= MAX_TOTAL_SCAN_FILES {
+    for (idx_q, &(pattern, include, case_sensitive, limit)) in search_specs.iter().enumerate() {
+        if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
             break;
         }
+        task.report(idx_q as u32, None, Some("Searching MyBatis files"));
         let query = TextQuery {
             pattern: pattern.to_owned(),
             regex: false,
@@ -461,9 +604,10 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         "**/application*.properties",
         "**/*.sql",
     ] {
-        if paths.len() >= MAX_TOTAL_SCAN_FILES {
+        if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
             break;
         }
+        task.report(0, None, Some("Scanning Mapper filenames"));
         if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES_PER_GLOB) {
             for p in found {
                 if should_index_path(&p) {
@@ -477,9 +621,9 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     }
 
     // Fallback for small repos or non-standard naming / mock hosts where search_text is unavailable.
-    if paths.len() < 100 {
+    if !task.is_cancelled() && paths.len() < 100 {
         for (glob, limit) in [("**/*.java", 400u32), ("**/*.kt", 200u32), ("**/*.xml", 200u32)] {
-            if paths.len() >= MAX_TOTAL_SCAN_FILES {
+            if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
                 break;
             }
             if let Ok(found) = project.find_files(glob, limit) {
@@ -497,21 +641,13 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
 
     // Phase 3: Read & parse collected files with cancellation support.
     let total = paths.len();
-    let task = if total >= AUTO_TASK_THRESHOLD {
-        Some(host::begin_task("Indexing MyBatis project", true))
-    } else {
-        None
-    };
-
     for (idx_i, path) in paths.iter().enumerate() {
-        if let Some(t) = &task {
-            if t.is_cancelled() {
-                break;
-            }
-            if idx_i % 20 == 0 {
-                let msg = format!("Scanning {idx_i}/{total}");
-                t.report(idx_i as u32, Some(total as u32), Some(&msg));
-            }
+        if task.is_cancelled() {
+            break;
+        }
+        if idx_i % 20 == 0 {
+            let msg = format!("Scanning {idx_i}/{total}");
+            task.report(idx_i as u32, Some(total as u32), Some(&msg));
         }
         let Ok(text) = project.read_file(path) else {
             continue;
@@ -524,7 +660,9 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     }
 
     // Phase 4: Resolve Mapper/Entity pairs referenced by XMLs that weren't matched yet (up to 150 simple names).
-    let missing_names: Vec<String> = {
+    let missing_names: Vec<String> = if task.is_cancelled() {
+        Vec::new()
+    } else {
         let model = cache.get_or_init(&root);
         let mut known_simples: BTreeSet<String> = BTreeSet::new();
         for f in model.files.values() {
@@ -565,12 +703,14 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         wanted.into_iter().take(150).collect()
     };
 
-    let cancelled = task.as_ref().is_some_and(|t| t.is_cancelled());
-    if !cancelled && paths.len() < MAX_TOTAL_SCAN_FILES {
+    if !task.is_cancelled() && paths.len() < MAX_TOTAL_SCAN_FILES {
         let mut fetched_count = paths.len();
-        for simple in missing_names {
-            if fetched_count >= MAX_TOTAL_SCAN_FILES {
+        for (idx_s, simple) in missing_names.into_iter().enumerate() {
+            if task.is_cancelled() || fetched_count >= MAX_TOTAL_SCAN_FILES {
                 break;
+            }
+            if idx_s % 10 == 0 {
+                task.report(total as u32, None, Some("Resolving XML references"));
             }
             if let Ok(found) = project.find_files(&format!("**/{simple}.java"), 4) {
                 for p in found {
@@ -593,10 +733,17 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         }
     }
 
-    let frameworks = detect_frameworks_from_build(project);
+    let cancelled = task.is_cancelled();
+    let frameworks = if cancelled {
+        Vec::new()
+    } else {
+        detect_frameworks_from_build(project)
+    };
     let model = cache.get_or_init(&root);
-    model.scanned = true;
-    model.detected_frameworks = frameworks;
+    if !cancelled {
+        model.scanned = true;
+        model.detected_frameworks = frameworks;
+    }
     model.ensure_lookup();
     drop(task);
     root
@@ -671,6 +818,21 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
     let lang = detect_language_from_path(&doc.path);
     let kind = classify_navigation_doc(&doc.path, lang, &doc.text);
     if kind == NavDocKind::Skip {
+        if (lang == "java" || lang == "kotlin") && doc.text.contains("@MapperScan") {
+            let pkgs = extract_mapper_scan_packages(&doc.text);
+            if !pkgs.is_empty() {
+                let root = host::project_of(&doc.path)
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| cache.resolve_root_for_doc(&doc.path));
+                let facts = FileFacts {
+                    path: doc.path.clone(),
+                    language: lang.to_owned(),
+                    mapper_scan_packages: pkgs,
+                    ..FileFacts::default()
+                };
+                cache.insert_file_facts(&root, &doc.path, content_hash(&doc.text), facts);
+            }
+        }
         return edges;
     }
 
@@ -1016,27 +1178,27 @@ fn sanitize_index_edges(text: &str, edges: &mut Edges) {
     edges.references.truncate(rem_refs);
     edges.markers.truncate(MAX_HOST_EDGES);
 
-    let total_bytes = |ed: &Edges| -> usize {
-        ed.definitions
-            .iter()
-            .chain(&ed.references)
-            .chain(&ed.markers)
-            .map(|a| a.key.len().saturating_add(32))
-            .sum::<usize>()
-            .saturating_add(
-                ed.aliases
-                    .iter()
-                    .map(|a| a.prefix.len() + a.target.len())
-                    .sum::<usize>(),
-            )
-    };
-    while total_bytes(edges) > MAX_HOST_OUTPUT_BYTES {
-        if !edges.references.is_empty() {
-            edges.references.pop();
-        } else if !edges.markers.is_empty() {
-            edges.markers.pop();
-        } else if !edges.definitions.is_empty() {
-            edges.definitions.pop();
+    let mut bytes: usize = edges
+        .definitions
+        .iter()
+        .chain(&edges.references)
+        .chain(&edges.markers)
+        .map(|a| a.key.len().saturating_add(32))
+        .sum::<usize>()
+        .saturating_add(
+            edges
+                .aliases
+                .iter()
+                .map(|a| a.prefix.len() + a.target.len())
+                .sum::<usize>(),
+        );
+    while bytes > MAX_HOST_OUTPUT_BYTES {
+        if let Some(a) = edges.references.pop() {
+            bytes = bytes.saturating_sub(a.key.len().saturating_add(32));
+        } else if let Some(a) = edges.markers.pop() {
+            bytes = bytes.saturating_sub(a.key.len().saturating_add(32));
+        } else if let Some(a) = edges.definitions.pop() {
+            bytes = bytes.saturating_sub(a.key.len().saturating_add(32));
         } else {
             edges.aliases.clear();
             break;
@@ -1269,5 +1431,35 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn sanitize_index_edges_trims_oversized_edges_in_linear_time() {
+        let mut text = String::new();
+        for _ in 0..4096 {
+            text.push_str("selectById\n");
+        }
+        let mut edges = Edges::default();
+        let long_prefix = "x".repeat(120);
+        for i in 0..4096u32 {
+            let range = openidea_plugin::Range::new(
+                openidea_plugin::Position::new(i, 0),
+                openidea_plugin::Position::new(i, 10),
+            );
+            edges.definitions.push(Anchor {
+                key: format!("mb-xml#{long_prefix}::{i}"),
+                range,
+            });
+            edges.references.push(Anchor {
+                key: format!("mb-java#{long_prefix}::{i}"),
+                range,
+            });
+            edges.markers.push(Anchor {
+                key: format!("mb-mark#{long_prefix}::{i}"),
+                range,
+            });
+        }
+        sanitize_index_edges(&text, &mut edges);
+        assert_valid_host_edges(&text, &edges);
     }
 }

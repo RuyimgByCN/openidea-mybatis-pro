@@ -42,13 +42,13 @@ pub fn provide_completion_list(
     doc: &ProviderDoc,
     at: Position,
 ) -> CompletionList {
-    model.ensure_lookup();
     let idx = LineIndex::new(&doc.text);
     let Some(offset) = idx.offset(&doc.text, at) else {
         return CompletionList::default();
     };
 
     if doc.language == "xml" {
+        model.ensure_config();
         let items = provide_xml_completions(model, doc, &idx, offset, at);
         return CompletionList {
             items,
@@ -57,6 +57,7 @@ pub fn provide_completion_list(
     }
 
     if doc.language == "java" || doc.language == "kotlin" {
+        model.ensure_config();
         return provide_jvm_completions(model, doc, &idx, offset, at);
     }
 
@@ -81,10 +82,7 @@ fn provide_jvm_completions(
     let mut incomplete = false;
 
     // Check if caret is inside a Mapper interface
-    let mapper_opt = model
-        .all_mappers()
-        .into_iter()
-        .find(|m| m.path == doc.path);
+    let mapper_opt = model.file_mappers(&doc.path).first().cloned();
 
     let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
     let before_caret = &doc.text[line_start..offset];
@@ -141,10 +139,7 @@ fn provide_jvm_completions(
     if mapper_opt.is_none()
         && let Some((recv, partial, part_start_abs)) = extract_member_call_at(before_caret, line_start)
         && let Some(type_name) = infer_local_or_field_type(&doc.text, recv)
-        && let Some(target_mapper) = model
-            .all_mappers()
-            .into_iter()
-            .find(|m| m.simple_name == simple_name(&type_name) || m.fqn == type_name)
+        && let Some(target_mapper) = model.mappers_for_name(&type_name).into_iter().next().cloned()
     {
         let replace_range = idx.range(&doc.text, part_start_abs, offset);
         let partial_low = partial.to_ascii_lowercase();
@@ -313,15 +308,13 @@ fn provide_xml_completions(
     at: Position,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
-    let xml = model
-        .all_xmls()
-        .into_iter()
-        .find(|x| x.path == doc.path);
+    let xml = model.file_xml(&doc.path).cloned();
     let ns = xml.as_ref().map(|x| x.namespace.as_str()).unwrap_or("");
-    let mapper = model
-        .all_mappers()
-        .into_iter()
-        .find(|m| m.fqn == ns);
+    let mapper = if ns.is_empty() {
+        None
+    } else {
+        model.mappers_for_fqn(ns).into_iter().next().cloned()
+    };
 
     let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
     let before_caret = &doc.text[line_start..offset];
@@ -711,19 +704,13 @@ pub fn provide_definition(
     doc: &ProviderDoc,
     at: Position,
 ) -> Vec<Location> {
-    model.ensure_lookup();
     let mut locs = Vec::new();
     if doc.language == "java" || doc.language == "kotlin" {
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
+        for mapper in model.file_mappers(&doc.path) {
             for method in &mapper.methods {
                 if position_contains(method.name_range, at) {
-                    for xml in model.all_xmls() {
-                        if xml.namespace == mapper.fqn
-                            && let Some(st) = xml.statements.iter().find(|s| s.id == method.name)
-                        {
+                    for xml in model.xmls_for_namespace(&mapper.fqn) {
+                        if let Some(st) = xml.statements.iter().find(|s| s.id == method.name) {
                             locs.push(Location {
                                 path: xml.path.clone(),
                                 range: st.id_range,
@@ -734,16 +721,11 @@ pub fn provide_definition(
             }
         }
     } else if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
+        if let Some(xml) = model.file_xml(&doc.path) {
             for stmt in &xml.statements {
                 if position_contains(stmt.id_range, at) {
-                    for mapper in model.all_mappers() {
-                        if mapper.fqn == xml.namespace
-                            && let Some(m) = mapper.methods.iter().find(|mm| mm.name == stmt.id)
-                        {
+                    for mapper in model.mappers_for_fqn(&xml.namespace) {
+                        if let Some(m) = mapper.methods.iter().find(|mm| mm.name == stmt.id) {
                             locs.push(Location {
                                 path: mapper.path.clone(),
                                 range: m.name_range,
@@ -778,17 +760,11 @@ pub fn provide_definition(
 }
 
 pub fn provide_line_markers(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<LineMarker> {
-    model.ensure_lookup();
     let mut markers = Vec::new();
-    let xmls = model.all_xmls();
-    let mappers = model.all_mappers();
 
     if doc.language == "java" || doc.language == "kotlin" {
-        for mapper in &mappers {
-            if mapper.path != doc.path {
-                continue;
-            }
-            if let Some(xml) = xmls.iter().find(|x| x.namespace == mapper.fqn) {
+        for mapper in model.file_mappers(&doc.path) {
+            if let Some(xml) = model.xmls_for_namespace(&mapper.fqn).into_iter().next() {
                 markers.push(LineMarker {
                     line: mapper.line,
                     icon: Some("icons/marker_to_xml.svg".into()),
@@ -814,11 +790,8 @@ pub fn provide_line_markers(model: &mut MyBatisProjectModel, doc: &ProviderDoc) 
             }
         }
     } else if doc.language == "xml" {
-        for xml in &xmls {
-            if xml.path != doc.path {
-                continue;
-            }
-            if let Some(mapper) = mappers.iter().find(|m| m.fqn == xml.namespace) {
+        if let Some(xml) = model.file_xml(&doc.path) {
+            if let Some(mapper) = model.mappers_for_fqn(&xml.namespace).into_iter().next() {
                 markers.push(LineMarker {
                     line: xml.namespace_range.start.line,
                     icon: Some("icons/marker_to_java.svg".into()),
@@ -851,22 +824,18 @@ pub fn provide_gutter_actions(
     model: &mut MyBatisProjectModel,
     doc: &ProviderDoc,
 ) -> Vec<GutterAction> {
-    model.ensure_lookup();
     let mut actions = Vec::new();
-    if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
-            for stmt in &xml.statements {
-                actions.push(GutterAction {
-                    line: stmt.line,
-                    icon: Some("icons/marker_sql.svg".into()),
-                    tooltip: format!("Evaluate dynamic SQL for `{}`", stmt.id),
-                    command: "evaluate-statement-at-caret".into(),
-                    argument: Some(format!("{}#{}", xml.namespace, stmt.id)),
-                });
-            }
+    if doc.language == "xml"
+        && let Some(xml) = model.file_xml(&doc.path)
+    {
+        for stmt in &xml.statements {
+            actions.push(GutterAction {
+                line: stmt.line,
+                icon: Some("icons/marker_sql.svg".into()),
+                tooltip: format!("Evaluate dynamic SQL for `{}`", stmt.id),
+                command: "evaluate-statement-at-caret".into(),
+                argument: Some(format!("{}#{}", xml.namespace, stmt.id)),
+            });
         }
     }
     actions
@@ -877,15 +846,12 @@ pub fn provide_hover(
     doc: &ProviderDoc,
     at: Position,
 ) -> Option<Hover> {
-    model.ensure_lookup();
     if doc.language == "java" || doc.language == "kotlin" {
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
+        let mappers = model.file_mappers(&doc.path).to_vec();
+        for mapper in &mappers {
             for method in &mapper.methods {
                 if position_contains(method.name_range, at) {
-                    if let Some(xml) = model.all_xmls().into_iter().find(|x| x.namespace == mapper.fqn)
+                    if let Some(xml) = model.xmls_for_namespace(&mapper.fqn).into_iter().next()
                         && let Some(stmt) = xml.statements.iter().find(|s| s.id == method.name)
                     {
                         return Some(
@@ -923,10 +889,7 @@ pub fn provide_hover(
             }
         }
     } else if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
+        if let Some(xml) = model.file_xml(&doc.path) {
             for stmt in &xml.statements {
                 for inc in &stmt.includes {
                     if position_contains(inc.range, at)
@@ -971,16 +934,11 @@ pub fn provide_inlay_hints(
     if !host::setting_bool("inlayHintsEnabled").unwrap_or(true) {
         return Vec::new();
     }
-    model.ensure_lookup();
     let mut hints = Vec::new();
 
     if doc.language == "java" || doc.language == "kotlin" {
-        let xmls = model.all_xmls();
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
-            let xml_opt = xmls.iter().find(|x| x.namespace == mapper.fqn);
+        for mapper in model.file_mappers(&doc.path) {
+            let xml_opt = model.xmls_for_namespace(&mapper.fqn).into_iter().next();
             for method in &mapper.methods {
                 if method.line < range.start.line || method.line > range.end.line {
                     continue;
@@ -1001,12 +959,8 @@ pub fn provide_inlay_hints(
             }
         }
     } else if doc.language == "xml" {
-        let mappers = model.all_mappers();
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
-            let mapper_opt = mappers.iter().find(|m| m.fqn == xml.namespace);
+        if let Some(xml) = model.file_xml(&doc.path) {
+            let mapper_opt = model.mappers_for_fqn(&xml.namespace).into_iter().next();
             for stmt in &xml.statements {
                 if stmt.line < range.start.line || stmt.line > range.end.line {
                     continue;
@@ -1039,13 +993,9 @@ pub fn provide_inlay_hints(
 }
 
 pub fn provide_injections(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<Injection> {
-    model.ensure_lookup();
     let mut out = Vec::new();
     if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
+        if let Some(xml) = model.file_xml(&doc.path) {
             for stmt in &xml.statements {
                 for r in &stmt.sql_text_ranges {
                     out.push(Injection {
@@ -1056,10 +1006,7 @@ pub fn provide_injections(model: &mut MyBatisProjectModel, doc: &ProviderDoc) ->
             }
         }
     } else if doc.language == "java" || doc.language == "kotlin" {
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
+        for mapper in model.file_mappers(&doc.path) {
             for method in &mapper.methods {
                 if let Some(ann) = &method.sql_annotation {
                     for r in &ann.sql_literal_ranges {
@@ -1079,33 +1026,31 @@ pub fn provide_document_links(
     model: &mut MyBatisProjectModel,
     doc: &ProviderDoc,
 ) -> Vec<DocumentLink> {
-    model.ensure_lookup();
+    model.ensure_config();
     let mut links = Vec::new();
     if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
-            if let Some(mapper) = model.all_mappers().into_iter().find(|m| m.fqn == xml.namespace) {
-                links.push(DocumentLink {
-                    range: xml.namespace_range,
-                    target: mapper.path,
-                });
-            }
+        if let Some(xml) = model.file_xml(&doc.path)
+            && let Some(mapper) = model.mappers_for_fqn(&xml.namespace).into_iter().next()
+        {
+            links.push(DocumentLink {
+                range: xml.namespace_range,
+                target: mapper.path.clone(),
+            });
         }
         if doc.text.contains("<configuration") {
             let idx = LineIndex::new(&doc.text);
-            let xmls = model.all_xmls();
-            let entities = model.all_entities();
             // Link <mapper resource="mapper/UserMapper.xml"/> and <typeAlias ... type="..."/>
             let mut pos = 0usize;
             while let Some(rel) = doc.text[pos..].find("resource=\"") {
                 let val_start = pos + rel + "resource=\"".len();
                 if let Some(end_rel) = doc.text[val_start..].find('"') {
                     let res = &doc.text[val_start..val_start + end_rel];
-                    if let Some(target_xml) = xmls
-                        .iter()
-                        .find(|x| x.path.ends_with(res) || x.path.ends_with(&format!("/{res}")))
+                    let slash_res = format!("/{res}");
+                    if let Some(target_xml) = model
+                        .files
+                        .values()
+                        .filter_map(|f| f.xml_mapper.as_ref())
+                        .find(|x| x.path.ends_with(res) || x.path.ends_with(&slash_res))
                     {
                         links.push(DocumentLink {
                             range: idx.range(&doc.text, val_start, val_start + end_rel),
@@ -1122,10 +1067,7 @@ pub fn provide_document_links(
                 let val_start = pos + rel + "type=\"".len();
                 if let Some(end_rel) = doc.text[val_start..].find('"') {
                     let ty = &doc.text[val_start..val_start + end_rel];
-                    if let Some(ent) = entities
-                        .iter()
-                        .find(|e| e.fqn == ty || e.simple_name == ty)
-                    {
+                    if let Some(ent) = model.resolve_entity_ref(ty) {
                         links.push(DocumentLink {
                             range: idx.range(&doc.text, val_start, val_start + end_rel),
                             target: ent.path.clone(),
@@ -1146,19 +1088,18 @@ pub fn provide_code_actions(
     doc: &ProviderDoc,
     selection: Range,
 ) -> Vec<CodeAction> {
-    model.ensure_lookup();
+    model.ensure_config();
     let mut actions = Vec::new();
 
     if doc.language == "java" || doc.language == "kotlin" {
         let is_kt = doc.language == "kotlin";
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
+        let mappers = model.file_mappers(&doc.path).to_vec();
+        for mapper in mappers {
             let xml_opt = model
-                .all_xmls()
+                .xmls_for_namespace(&mapper.fqn)
                 .into_iter()
-                .find(|x| x.namespace == mapper.fqn);
+                .next()
+                .cloned();
 
             for method in &mapper.methods {
                 if !position_contains(method.full_range, selection.start)
@@ -1265,14 +1206,12 @@ pub fn provide_code_actions(
             }
         }
     } else if doc.language == "xml" {
-        for xml in model.all_xmls() {
-            if xml.path != doc.path {
-                continue;
-            }
+        if let Some(xml) = model.file_xml(&doc.path).cloned() {
             let mapper_opt = model
-                .all_mappers()
+                .mappers_for_fqn(&xml.namespace)
                 .into_iter()
-                .find(|m| m.fqn == xml.namespace);
+                .next()
+                .cloned();
 
             for stmt in &xml.statements {
                 if !position_contains(stmt.full_range, selection.start) {
@@ -1799,7 +1738,7 @@ pub fn provide_file_actions(
     doc: &ProviderDoc,
     selection: Range,
 ) -> Vec<FileAction> {
-    model.ensure_lookup();
+    model.ensure_config();
     let mut actions = Vec::new();
     if doc.language == "java" || doc.language == "kotlin" {
         let is_kt = doc.language == "kotlin";
@@ -1809,14 +1748,13 @@ pub fn provide_file_actions(
             .lines()
             .nth(selection.start.line as usize)
             .unwrap_or("");
-        for mapper in model.all_mappers() {
-            if mapper.path != doc.path {
-                continue;
-            }
+        let mappers = model.file_mappers(&doc.path).to_vec();
+        for mapper in mappers {
             let linked_xml = model
-                .all_xmls()
+                .xmls_for_namespace(&mapper.fqn)
                 .into_iter()
-                .find(|x| x.namespace == mapper.fqn);
+                .next()
+                .cloned();
             let entity = mapper
                 .entity_type
                 .as_deref()
@@ -1987,16 +1925,16 @@ pub fn provide_file_actions(
         }
 
         // A4. On Java/Kotlin Entity class -> One-click Generate Mapper + XML + DDL
-        for entity in model.all_entities() {
-            if entity.path != doc.path {
-                continue;
-            }
-            let has_mapper = model.all_mappers().into_iter().any(|m| {
-                m.entity_type
-                    .as_deref()
-                    .is_some_and(|et| simple_name(et) == entity.simple_name)
-                    || m.simple_name == format!("{}Mapper", entity.simple_name)
-            });
+        let entities = model.file_entities(&doc.path).to_vec();
+        for entity in entities {
+            let has_mapper = model
+                .mapper_paths_by_simple
+                .contains_key(&format!("{}Mapper", entity.simple_name))
+                || model.files.values().flat_map(|f| f.mappers.iter()).any(|m| {
+                    m.entity_type
+                        .as_deref()
+                        .is_some_and(|et| simple_name(et) == entity.simple_name)
+                });
             if !has_mapper
                 && let Some(tbl) = model.resolve_table(&entity.table_name)
             {
@@ -2322,11 +2260,10 @@ pub fn provide_document_symbols(
     model: &mut MyBatisProjectModel,
     doc: &ProviderDoc,
 ) -> Vec<DocumentSymbol> {
-    model.ensure_lookup();
     if doc.language != "xml" {
         return Vec::new();
     }
-    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+    let Some(xml) = model.file_xml(&doc.path) else {
         return Vec::new();
     };
     let idx = LineIndex::new(&doc.text);
@@ -2379,11 +2316,10 @@ pub fn provide_document_symbols(
 }
 
 pub fn provide_folding(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<FoldRange> {
-    model.ensure_lookup();
     if doc.language != "xml" {
         return Vec::new();
     }
-    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+    let Some(xml) = model.file_xml(&doc.path) else {
         return Vec::new();
     };
     let mut folds = Vec::new();
@@ -2413,11 +2349,10 @@ pub fn provide_document_highlights(
     doc: &ProviderDoc,
     at: Position,
 ) -> Vec<Highlight> {
-    model.ensure_lookup();
     if doc.language != "xml" {
         return Vec::new();
     }
-    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+    let Some(xml) = model.file_xml(&doc.path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2865,14 +2800,10 @@ fn select_missing_result_quickfix(
 }
 
 pub fn provide_code_lenses(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<CodeLens> {
-    model.ensure_lookup();
     let mut lenses = Vec::new();
     if doc.language == "xml" {
-        if let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) {
-            let mapper_opt = model
-                .all_mappers()
-                .into_iter()
-                .find(|m| m.fqn == xml.namespace);
+        if let Some(xml) = model.file_xml(&doc.path) {
+            let mapper_opt = model.mappers_for_fqn(&xml.namespace).into_iter().next();
             for stmt in &xml.statements {
                 lenses.push(CodeLens {
                     range: stmt.id_range,
@@ -2893,11 +2824,8 @@ pub fn provide_code_lenses(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -
             }
         }
     } else if doc.language == "java" || doc.language == "kotlin" {
-        if let Some(mapper) = model.all_mappers().into_iter().find(|m| m.path == doc.path) {
-            let xml_opt = model
-                .all_xmls()
-                .into_iter()
-                .find(|x| x.namespace == mapper.fqn);
+        if let Some(mapper) = model.file_mappers(&doc.path).first() {
+            let xml_opt = model.xmls_for_namespace(&mapper.fqn).into_iter().next();
             for method in &mapper.methods {
                 if method.is_default_method {
                     continue;
@@ -2942,7 +2870,6 @@ pub fn provide_type_definition(
     doc: &ProviderDoc,
     at: Position,
 ) -> Vec<Location> {
-    model.ensure_lookup();
     if doc.language != "xml" {
         return Vec::new();
     }

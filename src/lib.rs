@@ -26,8 +26,8 @@ use crate::console_rules::mybatis_console_rules;
 use crate::diagnostics::{inspect_project, to_host_diagnostics};
 use crate::dynamic_sql::evaluate_dynamic_sql;
 use crate::index::{
-    ProjectCache, build_document_index_edges, detect_language_from_path, prefilter_relevant,
-    scan_project, should_index_path,
+    ProjectCache, build_document_index_edges, detect_language_from_path,
+    hydrate_direct_counterpart, is_provider_relevant, scan_project, should_index_path,
 };
 use crate::log_to_sql::{convert_mybatis_logs, convert_mybatis_logs_filtered, summarize_sql_logs};
 use crate::method_name_sql::generate_sql_from_method_name;
@@ -35,6 +35,7 @@ use crate::model::{DdlTable, MyBatisFramework, MyBatisProjectModel, SqlDialect};
 use crate::parser_ddl::parse_ddl_tables;
 use crate::parser_java::{
     add_param_annotations_edit, annotation_to_xml_edit, insert_sql_annotation_edit,
+    parse_jvm_source,
 };
 use crate::parser_xml::{insert_xml_statement_edit, xml_to_annotation_sql};
 use crate::providers::{
@@ -345,31 +346,57 @@ impl MyBatisPlugin {
             model.synced_pasted_version = self.pasted_tables_version;
             model.lookup_dirty = true;
         }
-        model.ensure_lookup();
     }
 
+    fn resolve_fast_root(&self, path: &str) -> Option<String> {
+        if let Some(last) = &self.last_project_root
+            && path_within_root(last, path)
+        {
+            return Some(last.clone());
+        }
+        None
+    }
+
+    /// Updates ONLY the current file (plus at most 1 direct counterpart probe) so editor
+    /// provider calls stay strictly bounded far below the host's 500ms edit_hard limit.
     fn ensure_doc_model(&mut self, path: &str, language: &str, text: &str) -> String {
         self.ensure_storage();
-        if let Some(proj) = host::project_of(path) {
-            let root = proj.root().unwrap_or_else(|_| "/".into());
-            let already_scanned = self.cache.projects.get(&root).is_some_and(|m| m.scanned);
-            if !already_scanned && should_index_path(path) && prefilter_relevant(language, text) {
-                scan_project(&mut self.cache, &proj);
+        if !is_provider_relevant(path, language, text) {
+            let root = self
+                .resolve_fast_root(path)
+                .or_else(|| host::project_of(path).and_then(|p| p.root().ok()))
+                .unwrap_or_else(|| self.cache.resolve_root_for_doc(path));
+            if self
+                .cache
+                .projects
+                .get(&root)
+                .is_some_and(|m| m.files.contains_key(path))
+            {
+                self.cache.invalidate_file_path(&root, path);
             }
-            self.cache.update_file_lazy(&root, path, language, text);
-            self.sync_pasted_tables_into_model(&root);
             return root;
         }
-        let root = self.cache.resolve_root_for_doc(path);
+        let proj = host::project_of(path);
+        let root = proj
+            .as_ref()
+            .and_then(|p| p.root().ok())
+            .or_else(|| self.resolve_fast_root(path))
+            .unwrap_or_else(|| self.cache.resolve_root_for_doc(path));
+        if self.last_project_root.is_none() {
+            self.last_project_root = Some(root.clone());
+        }
         self.cache.update_file_lazy(&root, path, language, text);
         self.sync_pasted_tables_into_model(&root);
+        if let Some(proj) = proj {
+            hydrate_direct_counterpart(&mut self.cache, &proj, &root, path);
+        }
         root
     }
 
     fn update_status_bar(&mut self, root: &str) {
         let model = self.cache.get_or_init(root);
-        let m_count = model.all_mappers().len();
-        let x_count = model.all_xmls().len();
+        let m_count = model.mapper_count();
+        let x_count = model.xml_count();
         let label = if m_count > 0 || x_count > 0 {
             format!("MyBatis ({m_count}/{x_count})")
         } else {
@@ -1165,7 +1192,7 @@ impl Plugin for MyBatisPlugin {
                 )
                 .ok_or_else(|| Error::Invalid(format!("Cannot derive SQL from `{method_name}`")))?;
 
-                if let Some(xml) = model.all_xmls().into_iter().find(|x| x.namespace == mapper.fqn)
+                if let Some(xml) = model.xmls_for_namespace(&mapper.fqn).into_iter().next().cloned()
                     && let Some(proj) = self.resolve_project(Some(ctx))
                     && let Ok(xml_text) = proj.read_file(&xml.path)
                     && let Some(edit) = insert_xml_statement_edit(&xml_text, &xml, &out.xml_statement)
@@ -1209,9 +1236,13 @@ impl Plugin for MyBatisPlugin {
                 );
                 let model = self.cache.get_or_init(&root);
                 let entity = model
-                    .all_entities()
-                    .into_iter()
-                    .find(|e| e.path == ed_path)
+                    .file_entities(&ed_path)
+                    .first()
+                    .cloned()
+                    .or_else(|| {
+                        let (_, entities) = parse_jvm_source(&ed_path, &doc.text, &ed_lang);
+                        entities.into_iter().next()
+                    })
                     .ok_or_else(|| Error::Invalid("No Entity class found in current file".into()))?;
                 let ddl = entity_to_ddl(&entity, dialect);
                 let _ = host::copy_to_clipboard(&ddl);
@@ -1242,9 +1273,9 @@ impl Plugin for MyBatisPlugin {
                 let root = self.ensure_project_scanned(Some(ctx));
                 let model = self.cache.get_or_init(&root);
                 let mapper = model
-                    .all_mappers()
-                    .into_iter()
-                    .find(|m| m.path == ed_path)
+                    .file_mappers(&ed_path)
+                    .first()
+                    .cloned()
                     .ok_or_else(|| Error::Invalid("Current file is not a Mapper".into()))?;
                 let code = generate_mapper_testcase(&mapper, None, true);
                 host::open_content_tab(&ContentTab {
@@ -1307,16 +1338,19 @@ impl Plugin for MyBatisPlugin {
                     let ed_lang = editor.language();
                     let caret = sels.first().map(|s| s.start).unwrap_or(Position::new(0, 0));
                     let root = self.ensure_doc_model(&ed_path, &ed_lang, &doc.text);
-                    let model = self.cache.get_or_init(&root);
-                    if let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == ed_path)
-                        && let Some(stmt) = xml
-                            .statements
-                            .iter()
-                            .find(|s| position_contains(s.full_range, caret))
-                    {
+                    let target_stmt = {
+                        let model = self.cache.get_or_init(&root);
+                        model.file_xml(&ed_path).and_then(|xml| {
+                            xml.statements
+                                .iter()
+                                .find(|s| position_contains(s.full_range, caret))
+                                .map(|stmt| (xml.namespace.clone(), stmt.id.clone()))
+                        })
+                    };
+                    if let Some((ns, stmt_id)) = target_stmt {
                         self.open_panel_tab(
                             "dynamicsql",
-                            Some(json!({ "namespace": xml.namespace, "statementId": stmt.id })),
+                            Some(json!({ "namespace": ns, "statementId": stmt_id })),
                             ctx,
                         );
                         return Ok(None);
@@ -1337,9 +1371,8 @@ impl Plugin for MyBatisPlugin {
                 let root = self.ensure_doc_model(&ed_path, &ed_lang, &doc.text);
                 let model = self.cache.get_or_init(&root);
                 let mapper = model
-                    .all_mappers()
-                    .into_iter()
-                    .find(|m| m.path == ed_path)
+                    .file_mappers(&ed_path)
+                    .first()
                     .ok_or_else(|| Error::Invalid("Current file is not a Mapper".into()))?;
                 let method = mapper
                     .methods
@@ -1607,7 +1640,7 @@ impl Plugin for MyBatisPlugin {
                         .or_else(|| self.last_project_root.clone())
                         .unwrap_or_else(|| "/".into());
                     let total = fc.created.len() + fc.modified.len() + fc.removed.len();
-                    if total > 200 {
+                    if total > 50 {
                         for p in fc.created.iter().chain(&fc.modified).chain(&fc.removed) {
                             self.cache.invalidate_file_path(&root, p);
                         }
@@ -1807,6 +1840,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn document_symbols(&mut self, doc: &LangDoc) -> Vec<DocumentSymbol> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1819,6 +1855,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn folding(&mut self, doc: &LangDoc) -> Vec<FoldRange> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1831,6 +1870,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn document_highlights(&mut self, doc: &LangDoc, at: Position) -> Vec<Highlight> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1855,6 +1897,11 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn document_links(&mut self, doc: &LangDoc) -> Vec<DocumentLink> {
+        if doc.language != "xml"
+            || (!doc.text.contains("<mapper") && !doc.text.contains("<configuration"))
+        {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1867,6 +1914,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1879,6 +1929,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn code_lenses(&mut self, doc: &LangDoc) -> Vec<CodeLens> {
+        if !is_provider_relevant(&doc.path, &doc.language, &doc.text) {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1891,6 +1944,9 @@ impl LanguageFeatures for MyBatisPlugin {
     }
 
     fn type_definition(&mut self, doc: &LangDoc, at: Position) -> Vec<Location> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -1905,6 +1961,9 @@ impl LanguageFeatures for MyBatisPlugin {
 
 impl Injections for MyBatisPlugin {
     fn injections(&mut self, doc: &LangDoc) -> Vec<Injection> {
+        if !is_provider_relevant(&doc.path, &doc.language, &doc.text) {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let pdoc = ProviderDoc {
             path: doc.path.clone(),
@@ -2423,6 +2482,9 @@ mod tests {
 
         let mut plugin = MyBatisPlugin::default();
         plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        plugin
+            .run_command("refresh-index", &mock.invocation(), None)
+            .unwrap();
 
         // 1. `.sql` postfix completion
         let postfix_col = "  findByUserName.sql".encode_utf16().count() as u32;
@@ -3634,5 +3696,245 @@ mod tests {
         cfg.framework = MyBatisFramework::MyBatis;
         let arts = crate::codegen::generate_crud(&tbl, &cfg);
         assert!(!arts.is_empty());
+    }
+
+    #[test]
+    fn editor_providers_never_scan_project_and_hydrate_direct_counterpart() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+
+        let mapper_path = "/project/src/main/java/com/example/mapper/UserMapper.java";
+        let xml_path = "/project/src/main/resources/mapper/UserMapper.xml";
+        let mapper_src = "package com.example.mapper;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface UserMapper {\n    String findUser(Long id);\n}\n";
+        let xml_src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mapper namespace=\"com.example.mapper.UserMapper\">\n    <select id=\"findUser\" resultType=\"string\">SELECT name FROM t_user WHERE id = #{id}</select>\n</mapper>\n";
+
+        mock.add_file(mapper_path, mapper_src);
+        mock.add_file(xml_path, xml_src);
+        for i in 0..200 {
+            mock.add_file(
+                &format!("/project/src/main/java/com/example/service/Dummy{i}Service.java"),
+                &format!("package com.example.service;\npublic class Dummy{i}Service {{\n    private int val = {i};\n}}\n"),
+            );
+        }
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        let java_pdoc = ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        };
+        let xml_pdoc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let java_ldoc = LangDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        };
+        let xml_ldoc = LangDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+
+        let markers = plugin.line_markers(&java_pdoc);
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.target.as_ref().is_some_and(|t| t.path == xml_path)),
+            "expected line marker from UserMapper.java to hydrated UserMapper.xml: {markers:?}"
+        );
+        let defs = plugin.definition(&java_pdoc, Position::new(4, 13));
+        assert!(
+            defs.iter().any(|l| l.path == xml_path),
+            "expected definition jump to hydrated UserMapper.xml: {defs:?}"
+        );
+        let _ = plugin.inlay_hints(
+            &HoverDoc {
+                path: mapper_path.into(),
+                language: "java".into(),
+                version: 1,
+                text: mapper_src.into(),
+            },
+            Range::new(Position::new(0, 0), Position::new(10, 0)),
+        );
+        let _ = plugin.hover(
+            &HoverDoc {
+                path: mapper_path.into(),
+                language: "java".into(),
+                version: 1,
+                text: mapper_src.into(),
+            },
+            Position::new(4, 13),
+        );
+        let _ = plugin.diagnostics(&DiagnosticsDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        });
+        let _ = plugin.injections(&java_ldoc);
+        let _ = plugin.code_lenses(&java_ldoc);
+        let _ = plugin.document_symbols(&xml_ldoc);
+        let _ = plugin.folding(&xml_ldoc);
+        let xml_markers = plugin.line_markers(&xml_pdoc);
+        assert!(
+            xml_markers
+                .iter()
+                .any(|m| m.target.as_ref().is_some_and(|t| t.path == mapper_path))
+        );
+
+        let model = plugin
+            .cache
+            .projects
+            .get("/project")
+            .expect("project model initialized");
+        assert!(
+            !model.scanned,
+            "editor providers must never trigger full scan_project"
+        );
+    }
+
+    #[test]
+    fn editor_provider_burst_under_50ms_with_3000_cached_files() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        for i in 0..1000 {
+            let m_path = format!("/project/src/main/java/com/corp/mapper/Item{i}Mapper.java");
+            let m_src = format!(
+                "package com.corp.mapper;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface Item{i}Mapper {{\n    String findOne(Long id);\n}}\n"
+            );
+            plugin.cache.update_file_lazy("/project", &m_path, "java", &m_src);
+
+            let x_path = format!("/project/src/main/resources/mapper/Item{i}Mapper.xml");
+            let x_src = format!(
+                "<mapper namespace=\"com.corp.mapper.Item{i}Mapper\"><select id=\"findOne\" resultType=\"string\">SELECT name FROM item_{i} WHERE id = #{{id}}</select></mapper>"
+            );
+            plugin.cache.update_file_lazy("/project", &x_path, "xml", &x_src);
+
+            let e_path = format!("/project/src/main/java/com/corp/entity/Item{i}.java");
+            let e_src = format!(
+                "package com.corp.entity;\nimport com.baomidou.mybatisplus.annotation.TableName;\n@TableName(\"item_{i}\")\npublic class Item{i} {{\n    private Long id;\n    private String name;\n}}\n"
+            );
+            plugin.cache.update_file_lazy("/project", &e_path, "java", &e_src);
+        }
+
+        // Dirty the cache with one more Mapper right before timing the provider burst.
+        let focus_mapper_path = "/project/src/main/java/com/corp/mapper/Item0Mapper.java";
+        let focus_mapper_src = "package com.corp.mapper;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface Item0Mapper {\n    String findOne(Long id);\n    String extra();\n}\n";
+        let focus_xml_path = "/project/src/main/resources/mapper/Item0Mapper.xml";
+        let focus_xml_src = "<mapper namespace=\"com.corp.mapper.Item0Mapper\"><select id=\"findOne\" resultType=\"string\">SELECT name FROM item_0 WHERE id = #{id}</select></mapper>";
+        let service_path = "/project/src/main/java/com/corp/service/OrderServiceImpl.java";
+        let service_src = "package com.corp.service;\npublic class OrderServiceImpl {\n    private String x;\n    public String getX() { return x; }\n}\n";
+
+        let started = std::time::Instant::now();
+        let m_markers = plugin.line_markers(&ProviderDoc {
+            path: focus_mapper_path.into(),
+            language: "java".into(),
+            version: 2,
+            text: focus_mapper_src.into(),
+        });
+        assert!(!m_markers.is_empty());
+        let _ = plugin.inlay_hints(
+            &HoverDoc {
+                path: focus_mapper_path.into(),
+                language: "java".into(),
+                version: 2,
+                text: focus_mapper_src.into(),
+            },
+            Range::new(Position::new(0, 0), Position::new(10, 0)),
+        );
+        let _ = plugin.diagnostics(&DiagnosticsDoc {
+            path: focus_mapper_path.into(),
+            language: "java".into(),
+            version: 2,
+            text: focus_mapper_src.into(),
+        });
+        let _ = plugin.hover(
+            &HoverDoc {
+                path: focus_mapper_path.into(),
+                language: "java".into(),
+                version: 2,
+                text: focus_mapper_src.into(),
+            },
+            Position::new(4, 13),
+        );
+        let _ = plugin.definition(
+            &ProviderDoc {
+                path: focus_mapper_path.into(),
+                language: "java".into(),
+                version: 2,
+                text: focus_mapper_src.into(),
+            },
+            Position::new(4, 13),
+        );
+
+        let x_ldoc = LangDoc {
+            path: focus_xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: focus_xml_src.into(),
+        };
+        let _ = plugin.injections(&x_ldoc);
+        let _ = plugin.code_lenses(&x_ldoc);
+        let _ = plugin.document_symbols(&x_ldoc);
+        let _ = plugin.folding(&x_ldoc);
+        let _ = plugin.gutter_actions(&x_ldoc);
+        let _ = plugin.document_links(&x_ldoc);
+
+        // Non-MyBatis ServiceImpl burst must also be instantaneous and skipped from cache.
+        let s_pdoc = ProviderDoc {
+            path: service_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: service_src.into(),
+        };
+        let s_ldoc = LangDoc {
+            path: service_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: service_src.into(),
+        };
+        assert!(plugin.line_markers(&s_pdoc).is_empty());
+        assert!(plugin.diagnostics(&DiagnosticsDoc {
+            path: service_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: service_src.into(),
+        }).is_empty());
+        assert!(plugin.injections(&s_ldoc).is_empty());
+        assert!(plugin.code_lenses(&s_ldoc).is_empty());
+        assert!(plugin.document_symbols(&s_ldoc).is_empty());
+        assert!(plugin.folding(&s_ldoc).is_empty());
+        assert!(plugin.gutter_actions(&s_ldoc).is_empty());
+        assert!(plugin.document_links(&s_ldoc).is_empty());
+
+        let elapsed = started.elapsed();
+        eprintln!("3000-file provider burst completed in {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "3000-file provider burst took too long: {elapsed:?}"
+        );
+        assert!(
+            !plugin
+                .cache
+                .projects
+                .get("/project")
+                .unwrap()
+                .files
+                .contains_key(service_path),
+            "non-MyBatis ServiceImpl should not be inserted into project files"
+        );
     }
 }
