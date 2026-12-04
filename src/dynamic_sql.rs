@@ -855,32 +855,32 @@ fn tokenize_ognl(s: &str) -> Vec<Tok> {
             i += 1;
             continue;
         }
-        if s[i..].starts_with("&&") {
+        if bytes[i..].starts_with(b"&&") {
             out.push(Tok::And);
             i += 2;
             continue;
         }
-        if s[i..].starts_with("||") {
+        if bytes[i..].starts_with(b"||") {
             out.push(Tok::Or);
             i += 2;
             continue;
         }
-        if s[i..].starts_with("==") {
+        if bytes[i..].starts_with(b"==") {
             out.push(Tok::Eq);
             i += 2;
             continue;
         }
-        if s[i..].starts_with("!=") {
+        if bytes[i..].starts_with(b"!=") {
             out.push(Tok::Neq);
             i += 2;
             continue;
         }
-        if s[i..].starts_with("<=") {
+        if bytes[i..].starts_with(b"<=") {
             out.push(Tok::Lte);
             i += 2;
             continue;
         }
-        if s[i..].starts_with(">=") {
+        if bytes[i..].starts_with(b">=") {
             out.push(Tok::Gte);
             i += 2;
             continue;
@@ -996,7 +996,7 @@ fn tokenize_ognl(s: &str) -> Vec<Tok> {
                     _ => out.push(Tok::Ident(word.to_owned())),
                 }
             }
-            _ => i += 1,
+            _ => i += s[i..].chars().next().map_or(1, char::len_utf8),
         }
     }
     out

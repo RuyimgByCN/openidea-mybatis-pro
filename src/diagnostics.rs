@@ -923,30 +923,42 @@ fn inspect_statement_sql_errors(
     let mut pos = 0usize;
     let mut where_tag_depth = 0usize;
     let bytes = body.as_bytes();
-    while pos < bytes.len() {
-        if body[pos..].starts_with("<!--") {
-            pos = body[pos + 4..].find("-->").map(|e| pos + 4 + e + 3).unwrap_or(bytes.len());
+    while let Some(rel) = bytes[pos..]
+        .iter()
+        .position(|&b| matches!(b, b'<' | b'w' | b'W'))
+    {
+        pos += rel;
+        if bytes[pos..].starts_with(b"<!--") {
+            pos = bytes[pos + 4..]
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map(|e| pos + 4 + e + 3)
+                .unwrap_or(bytes.len());
             continue;
         }
-        if body[pos..].starts_with("<![CDATA[") {
-            pos = body[pos + 9..].find("]]>").map(|e| pos + 9 + e + 3).unwrap_or(bytes.len());
+        if bytes[pos..].starts_with(b"<![CDATA[") {
+            pos = bytes[pos + 9..]
+                .windows(3)
+                .position(|w| w == b"]]>")
+                .map(|e| pos + 9 + e + 3)
+                .unwrap_or(bytes.len());
             continue;
         }
-        if body[pos..].starts_with("<where")
-            && body.as_bytes().get(pos + 6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        if bytes[pos..].starts_with(b"<where")
+            && bytes.get(pos + 6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
         {
             where_tag_depth += 1;
-            if let Some(gt) = body[pos..].find('>') {
+            if let Some(gt) = bytes[pos..].iter().position(|&b| b == b'>') {
                 pos += gt + 1;
                 continue;
             }
-        } else if body[pos..].starts_with("</where>") {
+        } else if bytes[pos..].starts_with(b"</where>") {
             where_tag_depth = where_tag_depth.saturating_sub(1);
             pos += "</where>".len();
             continue;
-        } else if body[pos..].starts_with("<foreach")
-            && body.as_bytes().get(pos + 8).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-            && let Some(gt) = body[pos..].find('>')
+        } else if bytes[pos..].starts_with(b"<foreach")
+            && bytes.get(pos + 8).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+            && let Some(gt) = bytes[pos..].iter().position(|&b| b == b'>')
         {
             let attrs = &body[pos..pos + gt + 1];
             let has_collection = attrs.contains("collection=") || attrs.contains("collection =");
@@ -976,21 +988,21 @@ fn inspect_statement_sql_errors(
             pos += gt + 1;
             continue;
         } else if bytes[pos] == b'<' {
-            if let Some(gt) = body[pos..].find('>') {
+            if let Some(gt) = bytes[pos..].iter().position(|&b| b == b'>') {
                 pos += gt + 1;
                 continue;
             }
         }
 
         if where_tag_depth == 0
-            && let Some(cand) = body.get(pos..pos + 5)
-            && cand.eq_ignore_ascii_case("WHERE")
+            && let Some(cand) = bytes.get(pos..pos + 5)
+            && cand.eq_ignore_ascii_case(b"WHERE")
         {
             let prev_ok = pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
             let next_ok = bytes
                 .get(pos + 5)
                 .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-            if prev_ok && next_ok {
+            if prev_ok && next_ok && body.is_char_boundary(pos) && body.is_char_boundary(pos + 5) {
                 let after = body[pos + 5..].trim_start();
                 let up_after = after.to_ascii_uppercase();
                 let bad_trailing = after.starts_with("<if")

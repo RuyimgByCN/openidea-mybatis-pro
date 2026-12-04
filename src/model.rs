@@ -678,6 +678,7 @@ pub struct MyBatisProjectModel {
     pub files: BTreeMap<String, FileFacts>,
     pub file_hashes: BTreeMap<String, u64>,
     pub pasted_tables: BTreeMap<String, DdlTable>,
+    pub synced_pasted_version: u64,
     pub detected_frameworks: Vec<String>,
     pub lookup_dirty: bool,
     pub mappers_by_fqn: BTreeMap<String, Vec<MapperInterface>>,

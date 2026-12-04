@@ -1,19 +1,27 @@
 use crate::model::{FileFacts, MyBatisFramework, MyBatisProjectModel};
 use crate::parser_ddl::{parse_ddl_tables, parse_spring_mybatis_config};
-use crate::parser_java::{extract_mapper_scan_packages, parse_jvm_source};
+use crate::parser_java::{extract_mapper_scan_packages, parse_jvm_source, parse_jvm_source_filtered};
 use crate::parser_xml::{parse_mybatis_config_xml, parse_mybatis_xml};
-use crate::text_util::{file_extension, path_within_root, strip_bom};
+use crate::text_util::{file_extension, path_within_root, simple_name, strip_bom};
 use openidea_plugin::indexing::{Alias, Anchor, Document as IndexDoc, Edges};
-use openidea_plugin::{Project, host};
+use openidea_plugin::{Project, TextQuery, host};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_SCAN_FILES_PER_GLOB: u32 = 800;
-const MAX_TOTAL_SCAN_FILES: usize = 1500;
+const MAX_SCAN_FILES_PER_GLOB: u32 = 1_500;
+const MAX_TOTAL_SCAN_FILES: usize = 3_000;
 const MAX_SCAN_FILE_BYTES: usize = 512 * 1024;
 const AUTO_TASK_THRESHOLD: usize = 25;
-const MAX_CACHED_FILES: usize = 2_000;
+const MAX_CACHED_FILES: usize = 3_000;
 const MAX_RAW_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_RAW_SOURCES: usize = 200;
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle.is_empty() || h.len() < needle.len() {
+        return false;
+    }
+    h.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
 
 pub fn content_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -25,30 +33,184 @@ pub fn content_hash(text: &str) -> u64 {
 }
 
 pub fn detect_language_from_path(path: &str) -> &'static str {
-    match file_extension(path).to_ascii_lowercase().as_str() {
-        "java" => "java",
-        "kt" | "kts" => "kotlin",
-        "xml" => "xml",
-        "sql" => "sql",
-        "yml" | "yaml" => "yaml",
-        "properties" => "properties",
-        _ => "plaintext",
+    let ext = file_extension(path);
+    if ext.eq_ignore_ascii_case("java") {
+        "java"
+    } else if ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts") {
+        "kotlin"
+    } else if ext.eq_ignore_ascii_case("xml") {
+        "xml"
+    } else if ext.eq_ignore_ascii_case("sql") {
+        "sql"
+    } else if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
+        "yaml"
+    } else if ext.eq_ignore_ascii_case("properties") {
+        "properties"
+    } else {
+        "plaintext"
     }
 }
 
 pub fn should_index_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("/target/")
-        || lower.contains("/build/")
-        || lower.contains("/node_modules/")
-        || lower.contains("/.git/")
+    if contains_ascii_ci(path, b"/target/")
+        || contains_ascii_ci(path, b"/build/")
+        || contains_ascii_ci(path, b"/node_modules/")
+        || contains_ascii_ci(path, b"/.git/")
+        || contains_ascii_ci(path, b"\\target\\")
+        || contains_ascii_ci(path, b"\\build\\")
+        || contains_ascii_ci(path, b"\\node_modules\\")
+        || contains_ascii_ci(path, b"\\.git\\")
     {
         return false;
     }
-    matches!(
-        file_extension(&lower),
-        "java" | "kt" | "xml" | "sql" | "yml" | "yaml" | "properties"
-    )
+    let ext = file_extension(path);
+    ext.eq_ignore_ascii_case("java")
+        || ext.eq_ignore_ascii_case("kt")
+        || ext.eq_ignore_ascii_case("xml")
+        || ext.eq_ignore_ascii_case("sql")
+        || ext.eq_ignore_ascii_case("yml")
+        || ext.eq_ignore_ascii_case("yaml")
+        || ext.eq_ignore_ascii_case("properties")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavDocKind {
+    Skip,
+    XmlMapper,
+    JvmMapperOnly,
+    JvmEntityOnly,
+    JvmBoth,
+}
+
+fn is_likely_entity_path(path: &str) -> bool {
+    let dir_match = contains_ascii_ci(path, b"/entity/")
+        || contains_ascii_ci(path, b"/entities/")
+        || contains_ascii_ci(path, b"/model/")
+        || contains_ascii_ci(path, b"/models/")
+        || contains_ascii_ci(path, b"/domain/")
+        || contains_ascii_ci(path, b"/pojo/")
+        || contains_ascii_ci(path, b"/po/")
+        || contains_ascii_ci(path, b"/do/")
+        || contains_ascii_ci(path, b"/dto/")
+        || contains_ascii_ci(path, b"/vo/")
+        || contains_ascii_ci(path, b"/bo/")
+        || contains_ascii_ci(path, b"/bean/")
+        || contains_ascii_ci(path, b"\\entity\\")
+        || contains_ascii_ci(path, b"\\model\\")
+        || contains_ascii_ci(path, b"\\domain\\")
+        || contains_ascii_ci(path, b"\\pojo\\")
+        || contains_ascii_ci(path, b"\\dto\\")
+        || contains_ascii_ci(path, b"\\vo\\");
+
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    for non_entity in [
+        "Service",
+        "ServiceImpl",
+        "Controller",
+        "Manager",
+        "Util",
+        "Utils",
+        "Helper",
+        "Config",
+        "Configuration",
+        "Handler",
+        "Filter",
+        "Interceptor",
+        "Aspect",
+        "Exception",
+        "Client",
+        "Feign",
+        "Adapter",
+        "Factory",
+        "Builder",
+        "Listener",
+        "Task",
+        "Job",
+        "Consumer",
+        "Producer",
+        "Mapper",
+        "Dao",
+    ] {
+        if stem.ends_with(non_entity) {
+            return false;
+        }
+    }
+    if dir_match {
+        return true;
+    }
+    for suffix in ["Entity", "PO", "DO", "VO", "DTO", "BO", "Model", "Bean"] {
+        if stem.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_navigation_doc(path: &str, lang: &str, text: &str) -> NavDocKind {
+    if text.len() > MAX_SCAN_FILE_BYTES {
+        return NavDocKind::Skip;
+    }
+    match lang {
+        "xml" => {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if file.eq_ignore_ascii_case("pom.xml")
+                || (file.len() >= 7 && file[..7].eq_ignore_ascii_case("logback"))
+                || (file.len() >= 5 && file[..5].eq_ignore_ascii_case("log4j"))
+            {
+                return NavDocKind::Skip;
+            }
+            if text.contains("<mapper") {
+                NavDocKind::XmlMapper
+            } else {
+                NavDocKind::Skip
+            }
+        }
+        "java" | "kotlin" => {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+            if stem.ends_with("Test") || stem.ends_with("Tests") {
+                return NavDocKind::Skip;
+            }
+            let has_mapper = text.contains("interface ")
+                && (text.contains("@Mapper")
+                    || text.contains("@Repository")
+                    || text.contains("BaseMapper")
+                    || text.contains("MPJBaseMapper")
+                    || text.contains("Mapper")
+                    || text.contains("Dao")
+                    || text.contains("@Select")
+                    || text.contains("@Insert")
+                    || text.contains("@Update")
+                    || text.contains("@Delete")
+                    || text.contains("@Param")
+                    || text.contains("ibatis")
+                    || text.contains("mybatis"));
+            let has_explicit_entity = text.contains("@TableName")
+                || text.contains("@Table")
+                || text.contains("@Entity")
+                || text.contains("@Alias")
+                || text.contains("@TableId")
+                || text.contains("@TableField")
+                || text.contains("@Column")
+                || text.contains("com.baomidou")
+                || text.contains("javax.persistence")
+                || text.contains("jakarta.persistence");
+            let has_model_pojo = !has_explicit_entity
+                && is_likely_entity_path(path)
+                && (text.contains("private ")
+                    || text.contains("data class ")
+                    || text.contains("record "));
+            let has_entity = has_explicit_entity || has_model_pojo;
+            match (has_mapper, has_entity) {
+                (true, true) => NavDocKind::JvmBoth,
+                (true, false) => NavDocKind::JvmMapperOnly,
+                (false, true) => NavDocKind::JvmEntityOnly,
+                (false, false) => NavDocKind::Skip,
+            }
+        }
+        _ => NavDocKind::Skip,
+    }
 }
 
 pub fn prefilter_relevant(language: &str, text: &str) -> bool {
@@ -235,18 +397,67 @@ impl ProjectCache {
 pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     let root = project.root().unwrap_or_else(|_| "/".to_owned());
     let mut paths: BTreeSet<String> = BTreeSet::new();
+    let excludes: Vec<String> = vec![
+        "**/target/**".into(),
+        "**/build/**".into(),
+        "**/node_modules/**".into(),
+        "**/.git/**".into(),
+    ];
+
+    // Phase 1: Use host's parallel ripgrep index so 100k-file repos don't read non-MyBatis files.
+    let search_specs: &[(&str, &[&str], bool, u32)] = &[
+        ("<mapper", &["**/*.xml"], true, 4_000),
+        ("<configuration", &["**/*.xml"], true, 100),
+        ("@Mapper", &["**/*.java", "**/*.kt"], true, 4_000),
+        ("BaseMapper", &["**/*.java", "**/*.kt"], true, 4_000),
+        ("@Select", &["**/*.java", "**/*.kt"], true, 2_000),
+        ("@TableName", &["**/*.java", "**/*.kt"], true, 2_000),
+        ("@Entity", &["**/*.java", "**/*.kt"], true, 1_000),
+        ("mybatis", &["**/*.yml", "**/*.yaml", "**/*.properties"], false, 200),
+        ("CREATE TABLE", &["**/*.sql"], false, 300),
+    ];
+    for &(pattern, include, case_sensitive, limit) in search_specs {
+        if paths.len() >= MAX_TOTAL_SCAN_FILES {
+            break;
+        }
+        let query = TextQuery {
+            pattern: pattern.to_owned(),
+            regex: false,
+            case_sensitive,
+            whole_word: false,
+            include: include.iter().map(|s| (*s).to_owned()).collect(),
+            exclude: excludes.clone(),
+        };
+        if let Ok(found) = project.search_text(&query, limit) {
+            for m in found.matches {
+                if should_index_path(&m.location.path) {
+                    paths.insert(m.location.path);
+                }
+                if paths.len() >= MAX_TOTAL_SCAN_FILES {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Phase 2: Targeted filename globs (covers convention-named Mappers/Entities even when search index isn't warm).
     for glob in [
-        "**/*.java",
-        "**/*.kt",
         "**/*Mapper.xml",
         "**/*mapper.xml",
         "**/*Dao.xml",
         "**/mybatis*.xml",
-        "**/*.sql",
+        "**/*Mapper.java",
+        "**/*Dao.java",
+        "**/*Mapper.kt",
+        "**/*Dao.kt",
         "**/application*.yml",
         "**/application*.yaml",
         "**/application*.properties",
+        "**/*.sql",
     ] {
+        if paths.len() >= MAX_TOTAL_SCAN_FILES {
+            break;
+        }
         if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES_PER_GLOB) {
             for p in found {
                 if should_index_path(&p) {
@@ -257,24 +468,28 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
                 }
             }
         }
-        if paths.len() >= MAX_TOTAL_SCAN_FILES {
-            break;
-        }
     }
-    // Also check any general XML files up to cap in case mapper XMLs don't follow *Mapper.xml naming
-    if paths.len() < MAX_TOTAL_SCAN_FILES
-        && let Ok(xmls) = project.find_files("**/*.xml", 300)
-    {
-        for p in xmls {
-            if should_index_path(&p) && !p.ends_with("/pom.xml") && p != "pom.xml" {
-                paths.insert(p);
-            }
+
+    // Fallback for small repos or non-standard naming / mock hosts where search_text is unavailable.
+    if paths.len() < 100 {
+        for (glob, limit) in [("**/*.java", 400u32), ("**/*.kt", 200u32), ("**/*.xml", 200u32)] {
             if paths.len() >= MAX_TOTAL_SCAN_FILES {
                 break;
+            }
+            if let Ok(found) = project.find_files(glob, limit) {
+                for p in found {
+                    if should_index_path(&p) && !p.ends_with("/pom.xml") && p != "pom.xml" {
+                        paths.insert(p);
+                    }
+                    if paths.len() >= MAX_TOTAL_SCAN_FILES {
+                        break;
+                    }
+                }
             }
         }
     }
 
+    // Phase 3: Read & parse collected files with cancellation support.
     let total = paths.len();
     let task = if total >= AUTO_TASK_THRESHOLD {
         Some(host::begin_task("Indexing MyBatis project", true))
@@ -282,7 +497,7 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         None
     };
 
-    for (idx_i, path) in paths.into_iter().enumerate() {
+    for (idx_i, path) in paths.iter().enumerate() {
         if let Some(t) = &task {
             if t.is_cancelled() {
                 break;
@@ -292,14 +507,84 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
                 t.report(idx_i as u32, Some(total as u32), Some(&msg));
             }
         }
-        let Ok(text) = project.read_file(&path) else {
+        let Ok(text) = project.read_file(path) else {
             continue;
         };
         if text.len() > MAX_SCAN_FILE_BYTES {
             continue;
         }
-        let lang = detect_language_from_path(&path);
-        cache.update_file_lazy(&root, &path, lang, &text);
+        let lang = detect_language_from_path(path);
+        cache.update_file_lazy(&root, path, lang, &text);
+    }
+
+    // Phase 4: Resolve Mapper/Entity pairs referenced by XMLs that weren't matched yet (up to 150 simple names).
+    let missing_names: Vec<String> = {
+        let model = cache.get_or_init(&root);
+        let mut known_simples: BTreeSet<String> = BTreeSet::new();
+        for f in model.files.values() {
+            for m in &f.mappers {
+                known_simples.insert(simple_name(&m.fqn).to_owned());
+            }
+            for e in &f.entities {
+                known_simples.insert(e.simple_name.clone());
+            }
+        }
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for f in model.files.values() {
+            if let Some(xml) = &f.xml_mapper {
+                if !xml.namespace.is_empty() {
+                    let s = simple_name(&xml.namespace);
+                    if !s.is_empty() && !known_simples.contains(s) {
+                        wanted.insert(s.to_owned());
+                    }
+                }
+                for rm in &xml.result_maps {
+                    if !rm.type_name.is_empty() {
+                        let s = simple_name(&rm.type_name);
+                        if !s.is_empty() && !known_simples.contains(s) && !is_primitive_like_name(s) {
+                            wanted.insert(s.to_owned());
+                        }
+                    }
+                }
+                for st in &xml.statements {
+                    if let Some(rt) = st.result_type.as_deref() {
+                        let s = simple_name(rt);
+                        if !s.is_empty() && !known_simples.contains(s) && !is_primitive_like_name(s) {
+                            wanted.insert(s.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        wanted.into_iter().take(150).collect()
+    };
+
+    let cancelled = task.as_ref().is_some_and(|t| t.is_cancelled());
+    if !cancelled && paths.len() < MAX_TOTAL_SCAN_FILES {
+        let mut fetched_count = paths.len();
+        for simple in missing_names {
+            if fetched_count >= MAX_TOTAL_SCAN_FILES {
+                break;
+            }
+            if let Ok(found) = project.find_files(&format!("**/{simple}.java"), 4) {
+                for p in found {
+                    if fetched_count >= MAX_TOTAL_SCAN_FILES {
+                        break;
+                    }
+                    if paths.contains(&p) || !should_index_path(&p) {
+                        continue;
+                    }
+                    if let Ok(text) = project.read_file(&p)
+                        && text.len() <= MAX_SCAN_FILE_BYTES
+                    {
+                        let lang = detect_language_from_path(&p);
+                        cache.update_file_lazy(&root, &p, lang, &text);
+                        paths.insert(p);
+                        fetched_count += 1;
+                    }
+                }
+            }
+        }
     }
 
     let frameworks = detect_frameworks_from_build(project);
@@ -309,6 +594,44 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     model.ensure_lookup();
     drop(task);
     root
+}
+
+fn is_primitive_like_name(s: &str) -> bool {
+    matches!(
+        s,
+        "int"
+            | "long"
+            | "double"
+            | "float"
+            | "boolean"
+            | "byte"
+            | "short"
+            | "char"
+            | "void"
+            | "Integer"
+            | "Long"
+            | "Double"
+            | "Float"
+            | "Boolean"
+            | "String"
+            | "Object"
+            | "Map"
+            | "HashMap"
+            | "LinkedHashMap"
+            | "List"
+            | "ArrayList"
+            | "Set"
+            | "BigDecimal"
+            | "Date"
+            | "LocalDate"
+            | "LocalDateTime"
+            | "map"
+            | "string"
+            | "int32"
+            | "int64"
+            | "_int"
+            | "_long"
+    )
 }
 
 fn detect_frameworks_from_build(project: &Project) -> Vec<String> {
@@ -340,16 +663,41 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
         return edges;
     }
     let lang = detect_language_from_path(&doc.path);
-    if !matches!(lang, "java" | "kotlin" | "xml") || !prefilter_relevant(lang, &doc.text) {
+    let kind = classify_navigation_doc(&doc.path, lang, &doc.text);
+    if kind == NavDocKind::Skip {
         return edges;
     }
-    let root = host::project_of(&doc.path)
-        .and_then(|p| p.root().ok())
-        .unwrap_or_else(|| cache.resolve_root_for_doc(&doc.path));
 
-    let mut facts = parse_file(&doc.path, lang, &doc.text);
-    // Background DocumentIndexer never needs full raw source retained in WASM memory.
-    facts.raw_source = None;
+    let mut facts = FileFacts {
+        path: doc.path.clone(),
+        language: lang.to_owned(),
+        ..FileFacts::default()
+    };
+    match kind {
+        NavDocKind::Skip => return edges,
+        NavDocKind::XmlMapper => {
+            if let Some(xml) = parse_mybatis_xml(&doc.path, &doc.text) {
+                facts.xml_mapper = Some(xml);
+            } else {
+                return edges;
+            }
+        }
+        NavDocKind::JvmMapperOnly => {
+            let (mappers, _) = parse_jvm_source_filtered(&doc.path, &doc.text, lang, true, false);
+            facts.mappers = mappers;
+            facts.mapper_scan_packages = extract_mapper_scan_packages(&doc.text);
+        }
+        NavDocKind::JvmEntityOnly => {
+            let (_, entities) = parse_jvm_source_filtered(&doc.path, &doc.text, lang, false, true);
+            facts.entities = entities;
+        }
+        NavDocKind::JvmBoth => {
+            let (mappers, entities) = parse_jvm_source_filtered(&doc.path, &doc.text, lang, true, true);
+            facts.mappers = mappers;
+            facts.entities = entities;
+            facts.mapper_scan_packages = extract_mapper_scan_packages(&doc.text);
+        }
+    }
 
     for mapper in &facts.mappers {
         // Class definition & marker to XML namespace
@@ -403,15 +751,18 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
     }
 
     for entity in &facts.entities {
+        let emit_simple = entity.type_alias.is_some() || !entity.table_name.is_empty();
         for field in &entity.fields {
             edges.definitions.push(Anchor {
                 key: format!("mb-field#{}::{}", entity.fqn, field.name),
                 range: field.name_range,
             });
-            edges.definitions.push(Anchor {
-                key: format!("mb-field-simple#{}::{}", entity.simple_name, field.name),
-                range: field.name_range,
-            });
+            if emit_simple {
+                edges.definitions.push(Anchor {
+                    key: format!("mb-field-simple#{}::{}", entity.simple_name, field.name),
+                    range: field.name_range,
+                });
+            }
         }
     }
 
@@ -610,12 +961,22 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
             !e.comment.is_empty() || e.type_alias.is_some() || e.fields.iter().any(|f| f.is_pk)
         });
     if cache_relevant {
+        let root = host::project_of(&doc.path)
+            .and_then(|p| p.root().ok())
+            .unwrap_or_else(|| cache.resolve_root_for_doc(&doc.path));
         cache.insert_file_facts(&root, &doc.path, content_hash(&doc.text), facts);
     }
     edges
 }
 
 fn sanitize_index_edges(text: &str, edges: &mut Edges) {
+    if edges.definitions.is_empty()
+        && edges.references.is_empty()
+        && edges.markers.is_empty()
+        && edges.aliases.is_empty()
+    {
+        return;
+    }
     const MAX_HOST_EDGES: usize = 4096;
     const MAX_HOST_ALIASES: usize = 256;
     const MAX_HOST_OUTPUT_BYTES: usize = 200_000;
@@ -810,5 +1171,97 @@ mod tests {
         assert!(model.files.len() <= MAX_CACHED_FILES, "cache grew too large: {}", model.files.len());
         assert_eq!(model.files.values().filter(|f| f.raw_source.is_some()).count(), 0);
         assert_eq!(model.files.len(), 50);
+    }
+
+    #[test]
+    fn index_100k_files_speed_and_memory_budget() {
+        let _mock = MockHost::install();
+        let mut cache = ProjectCache::default();
+        let started = std::time::Instant::now();
+        let mut total_edges = 0usize;
+
+        // 86,000 non-MyBatis Java classes (Services, Controllers, Utils, Configs, Tests)
+        for i in 0..86_000 {
+            let suffix = match i % 5 {
+                0 => "ServiceImpl",
+                1 => "Controller",
+                2 => "Util",
+                3 => "Config",
+                _ => "Test",
+            };
+            let path = format!("/huge/mod-{}/src/main/java/com/corp/Item{i}{suffix}.java", i % 20);
+            let text = format!(
+                "package com.corp;\n// 中文注释 {}\npublic class Item{i}{suffix} {{\n    private String name;\n    public String getName() {{ return name; }}\n}}\n",
+                i % 7
+            );
+            let e = build_document_index_edges(
+                &mut cache,
+                &IndexDoc { path, text, symbols: Vec::new() },
+            );
+            assert!(e.definitions.is_empty() && e.references.is_empty() && e.markers.is_empty());
+        }
+
+        // 10,000 non-MyBatis XML files
+        for i in 0..10_000 {
+            let path = if i % 10 == 0 {
+                format!("/huge/mod-{i}/pom.xml")
+            } else {
+                format!("/huge/mod-{}/src/main/resources/spring-{i}.xml", i % 20)
+            };
+            let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- 中文配置注释 -->\n<beans><bean id=\"x\"/></beans>\n".to_owned();
+            let e = build_document_index_edges(
+                &mut cache,
+                &IndexDoc { path, text, symbols: Vec::new() },
+            );
+            assert!(e.definitions.is_empty() && e.references.is_empty() && e.markers.is_empty());
+        }
+
+        // 2,000 Java Mappers
+        for i in 0..2_000 {
+            let path = format!("/huge/mod-{}/src/main/java/com/corp/mapper/Rec{i}Mapper.java", i % 20);
+            let text = format!(
+                "package com.corp.mapper;\nimport org.apache.ibatis.annotations.Mapper;\nimport org.apache.ibatis.annotations.Param;\n@Mapper\npublic interface Rec{i}Mapper {{\n    String findOne(@Param(\"id\") Long id, @Param(\"status\") String status);\n}}\n"
+            );
+            let e = build_document_index_edges(
+                &mut cache,
+                &IndexDoc { path, text, symbols: Vec::new() },
+            );
+            assert!(!e.definitions.is_empty() && !e.references.is_empty());
+            total_edges += e.definitions.len() + e.references.len() + e.aliases.len() + e.markers.len();
+        }
+
+        // 2,000 MyBatis XML Mappers with UTF-8 BOM, Chinese comments, dynamic tags, and resultMap
+        for i in 0..2_000 {
+            let path = format!("/huge/mod-{}/src/main/resources/mapper/Rec{i}Mapper.xml", i % 20);
+            let text = format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- 中文映射 {i} -->\n<mapper namespace=\"com.corp.mapper.Rec{i}Mapper\">\n  <resultMap id=\"BaseMap\" type=\"com.corp.entity.Rec{i}\">\n    <id column=\"id\" property=\"id\"/>\n  </resultMap>\n  <sql id=\"Cols\">id, name</sql>\n  <select id=\"findOne\" resultMap=\"BaseMap\">SELECT <include refid=\"Cols\"/> FROM rec_{i} <where><if test=\"status != null\">AND status = '正常' AND name = #{{status}}</if></where></select>\n</mapper>\n"
+            );
+            let e = build_document_index_edges(
+                &mut cache,
+                &IndexDoc { path, text, symbols: Vec::new() },
+            );
+            assert!(!e.definitions.is_empty() && !e.references.is_empty());
+            total_edges += e.definitions.len() + e.references.len() + e.aliases.len() + e.markers.len();
+        }
+
+        let elapsed = started.elapsed();
+        let secs = elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "100k files indexed in {elapsed:?} ({:.0} files/sec, total_edges={total_edges})",
+            100_000.0 / secs
+        );
+
+        assert!(total_edges < 200_000, "exceeded 200k global edge cap: {total_edges}");
+        let total_cached: usize = cache.projects.values().map(|m| m.files.len()).sum();
+        assert!(total_cached <= MAX_CACHED_FILES * cache.projects.len().max(1));
+        assert_eq!(
+            cache
+                .projects
+                .values()
+                .flat_map(|m| m.files.values())
+                .filter(|f| f.raw_source.is_some())
+                .count(),
+            0
+        );
     }
 }

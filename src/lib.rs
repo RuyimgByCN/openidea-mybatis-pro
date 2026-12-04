@@ -26,8 +26,8 @@ use crate::console_rules::mybatis_console_rules;
 use crate::diagnostics::{inspect_project, to_host_diagnostics};
 use crate::dynamic_sql::evaluate_dynamic_sql;
 use crate::index::{
-    ProjectCache, build_document_index_edges, detect_language_from_path, scan_project,
-    should_index_path,
+    ProjectCache, build_document_index_edges, detect_language_from_path, prefilter_relevant,
+    scan_project, should_index_path,
 };
 use crate::log_to_sql::{convert_mybatis_logs, convert_mybatis_logs_filtered, summarize_sql_logs};
 use crate::method_name_sql::generate_sql_from_method_name;
@@ -89,6 +89,7 @@ pub struct CustomTemplate {
 pub struct MyBatisPlugin {
     cache: ProjectCache,
     pasted_tables: Vec<DdlTable>,
+    pasted_tables_version: u64,
     custom_templates: Vec<CustomTemplate>,
     ai_prompts: Vec<CustomTemplate>,
     console_highlight_override: Option<bool>,
@@ -226,6 +227,9 @@ impl MyBatisPlugin {
         if let Ok(Some(raw)) = host::storage::get(STORAGE_PASTED_TABLES)
             && let Ok(tbls) = serde_json::from_str::<Vec<DdlTable>>(&raw)
         {
+            if !tbls.is_empty() {
+                self.pasted_tables_version = self.pasted_tables_version.wrapping_add(1);
+            }
             self.pasted_tables = tbls;
         }
         if let Ok(Some(raw)) = host::storage::get(STORAGE_CUSTOM_TEMPLATES)
@@ -330,15 +334,17 @@ impl MyBatisPlugin {
     }
 
     fn sync_pasted_tables_into_model(&mut self, root: &str) {
-        let pasted = self.pasted_tables.clone();
         let model = self.cache.get_or_init(root);
-        model.pasted_tables.clear();
-        for t in pasted {
-            model
-                .pasted_tables
-                .insert(t.name.to_ascii_lowercase(), t);
+        if model.synced_pasted_version != self.pasted_tables_version {
+            model.pasted_tables.clear();
+            for t in &self.pasted_tables {
+                model
+                    .pasted_tables
+                    .insert(t.name.to_ascii_lowercase(), t.clone());
+            }
+            model.synced_pasted_version = self.pasted_tables_version;
+            model.lookup_dirty = true;
         }
-        model.lookup_dirty = true;
         model.ensure_lookup();
     }
 
@@ -347,7 +353,7 @@ impl MyBatisPlugin {
         if let Some(proj) = host::project_of(path) {
             let root = proj.root().unwrap_or_else(|_| "/".into());
             let already_scanned = self.cache.projects.get(&root).is_some_and(|m| m.scanned);
-            if !already_scanned {
+            if !already_scanned && should_index_path(path) && prefilter_relevant(language, text) {
                 scan_project(&mut self.cache, &proj);
             }
             self.cache.update_file_lazy(&root, path, language, text);
@@ -579,6 +585,7 @@ impl MyBatisPlugin {
                         .retain(|x| !x.name.eq_ignore_ascii_case(&t.name));
                     self.pasted_tables.push(t.clone());
                 }
+                self.pasted_tables_version = self.pasted_tables_version.wrapping_add(1);
                 self.persist_pasted_tables();
                 self.sync_pasted_tables_into_model(&root);
                 Ok(json!({ "tables": parsed, "allTables": self.cache.get_or_init(&root).all_tables() }))
@@ -588,6 +595,7 @@ impl MyBatisPlugin {
                 let name = params["name"].as_str().unwrap_or_default();
                 self.pasted_tables
                     .retain(|t| !t.name.eq_ignore_ascii_case(name));
+                self.pasted_tables_version = self.pasted_tables_version.wrapping_add(1);
                 self.persist_pasted_tables();
                 self.sync_pasted_tables_into_model(&root);
                 Ok(json!({ "tables": self.cache.get_or_init(&root).all_tables() }))

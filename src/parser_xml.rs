@@ -30,20 +30,20 @@ pub fn parse_mybatis_xml(path: &str, text: &str) -> Option<XmlMapper> {
 
     let mut cursor = mapper_tag_end;
     let bytes = text.as_bytes();
-    while cursor < bytes.len() {
+    while let Some(rel) = bytes[cursor..].iter().position(|&b| b == b'<') {
+        cursor += rel;
         // Skip XML comments
-        if text[cursor..].starts_with("<!--") {
+        if bytes[cursor..].starts_with(b"<!--") {
             if let Some(end) = text[cursor + 4..].find("-->") {
                 cursor += 4 + end + 3;
                 continue;
             }
             break;
         }
-        if bytes[cursor] != b'<' {
-            cursor += 1;
-            continue;
-        }
-        if text[cursor..].starts_with("</mapper>") || text[cursor..].starts_with("<?") || text[cursor..].starts_with("<!") {
+        if bytes[cursor..].starts_with(b"</mapper>")
+            || bytes[cursor..].starts_with(b"<?")
+            || bytes[cursor..].starts_with(b"<!")
+        {
             cursor += 1;
             continue;
         }
@@ -228,13 +228,14 @@ fn parse_select_keys(
     body_end: usize,
 ) -> Vec<SelectKeyDef> {
     let mut keys = Vec::new();
+    let bytes = text.as_bytes();
     let mut pos = body_start;
-    while pos < body_end {
-        if text[pos..body_end].starts_with("<selectKey")
-            && text[pos + 10..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace() || c == '>')
+    while let Some(rel) = bytes[pos..body_end].iter().position(|&b| b == b'<') {
+        pos += rel;
+        if bytes[pos..body_end].starts_with(b"<selectKey")
+            && bytes
+                .get(pos + 10)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
             && let Some((_, tag_end)) = find_tag_open_end(text, pos)
         {
             let tattrs = &text[pos..tag_end.min(body_end)];
@@ -264,14 +265,45 @@ fn scan_statement_body(
     let mut includes = Vec::new();
     let mut ognl_exprs = Vec::new();
     let mut sql_text_ranges = Vec::new();
+    let mut seen_offsets = std::collections::BTreeSet::new();
 
     let mut foreach_stack: Vec<Vec<String>> = Vec::new();
     let mut bind_vars: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
     let mut pos = body_start;
     let mut text_seg_start = body_start;
 
-    while pos < body_end {
-        if text[pos..body_end].starts_with("<!--") {
+    while let Some(rel) = bytes[pos..body_end]
+        .iter()
+        .position(|&b| matches!(b, b'<' | b'#' | b'$'))
+    {
+        pos += rel;
+        if bytes[pos] == b'#' || bytes[pos] == b'$' {
+            if (bytes[pos..body_end].starts_with(b"#{")
+                || bytes[pos..body_end].starts_with(b"${"))
+                && let Some(close) = text[pos + 2..body_end].find('}')
+            {
+                let full_end = pos + 2 + close + 1;
+                if seen_offsets.insert(pos)
+                    && let Some(pr) = parse_param_ref(
+                        text,
+                        idx,
+                        pos,
+                        full_end,
+                        &current_vars(&foreach_stack),
+                        &bind_vars,
+                    )
+                {
+                    params.push(pr);
+                }
+                pos = full_end;
+                continue;
+            }
+            pos += 1;
+            continue;
+        }
+
+        if bytes[pos..body_end].starts_with(b"<!--") {
             flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
             if let Some(end) = text[pos + 4..body_end].find("-->") {
                 pos += 4 + end + 3;
@@ -282,7 +314,7 @@ fn scan_statement_body(
             text_seg_start = pos;
             break;
         }
-        if text[pos..body_end].starts_with("<![CDATA[") {
+        if bytes[pos..body_end].starts_with(b"<![CDATA[") {
             flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
             let cdata_inner_start = pos + 9;
             if let Some(end) = text[cdata_inner_start..body_end].find("]]>") {
@@ -308,176 +340,81 @@ fn scan_statement_body(
                 continue;
             }
         }
-        if text.as_bytes()[pos] == b'<' {
+        if bytes[pos..body_end].starts_with(b"</") {
             flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
-            if text[pos..body_end].starts_with("</") {
-                if let Some(close_end) = text[pos..body_end].find('>') {
-                    let close_name = text[pos + 2..pos + close_end].trim();
-                    if close_name == "foreach" {
-                        foreach_stack.pop();
-                    }
-                    pos += close_end + 1;
-                    text_seg_start = pos;
-                    continue;
+            if let Some(close_end) = text[pos..body_end].find('>') {
+                let close_name = text[pos + 2..pos + close_end].trim();
+                if close_name == "foreach" {
+                    foreach_stack.pop();
                 }
-            } else if let Some(tag_name) = read_tag_name(text, pos + 1)
-                && let Some((self_closing, tag_end)) = find_tag_open_end(text, pos)
+                pos += close_end + 1;
+                text_seg_start = pos;
+                continue;
+            }
+        } else if let Some(tag_name) = read_tag_name(text, pos + 1)
+            && let Some((self_closing, tag_end)) = find_tag_open_end(text, pos)
+        {
+            flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
+            let tag_end = tag_end.min(body_end);
+            let attrs = &text[pos..tag_end];
+            if tag_name == "include"
+                && let Some((refid, rs, re)) = extract_attr_with_span(attrs, "refid")
             {
-                let tag_end = tag_end.min(body_end);
-                let attrs = &text[pos..tag_end];
-                if tag_name == "include"
-                    && let Some((refid, rs, re)) = extract_attr_with_span(attrs, "refid")
-                {
-                    includes.push(IncludeRef {
-                        refid,
-                        range: idx.range(text, pos + rs, pos + re),
-                    });
-                } else if (tag_name == "if" || tag_name == "when")
-                    && let Some((expr, rs, re)) = extract_attr_with_span(attrs, "test")
-                {
+                includes.push(IncludeRef {
+                    refid,
+                    range: idx.range(text, pos + rs, pos + re),
+                });
+            } else if (tag_name == "if" || tag_name == "when")
+                && let Some((expr, rs, re)) = extract_attr_with_span(attrs, "test")
+            {
+                ognl_exprs.push(OgnlExpr {
+                    expr,
+                    tag: tag_name.clone(),
+                    range: idx.range(text, pos + rs, pos + re),
+                    in_foreach_vars: current_vars(&foreach_stack),
+                    in_bind_vars: bind_vars.clone(),
+                });
+            } else if tag_name == "bind" {
+                if let Some((name, _, _)) = extract_attr_with_span(attrs, "name") {
+                    bind_vars.push(name);
+                }
+                if let Some((expr, rs, re)) = extract_attr_with_span(attrs, "value") {
                     ognl_exprs.push(OgnlExpr {
                         expr,
-                        tag: tag_name.clone(),
+                        tag: "bind".into(),
                         range: idx.range(text, pos + rs, pos + re),
                         in_foreach_vars: current_vars(&foreach_stack),
                         in_bind_vars: bind_vars.clone(),
                     });
-                } else if tag_name == "bind" {
-                    if let Some((name, _, _)) = extract_attr_with_span(attrs, "name") {
-                        bind_vars.push(name);
-                    }
-                    if let Some((expr, rs, re)) = extract_attr_with_span(attrs, "value") {
-                        ognl_exprs.push(OgnlExpr {
-                            expr,
-                            tag: "bind".into(),
-                            range: idx.range(text, pos + rs, pos + re),
-                            in_foreach_vars: current_vars(&foreach_stack),
-                            in_bind_vars: bind_vars.clone(),
-                        });
-                    }
-                } else if tag_name == "foreach" && !self_closing {
-                    let mut vars = Vec::new();
-                    if let Some((item, _, _)) = extract_attr_with_span(attrs, "item") {
-                        vars.push(item);
-                    }
-                    if let Some((index, _, _)) = extract_attr_with_span(attrs, "index") {
-                        vars.push(index);
-                    }
-                    if let Some((coll, rs, re)) = extract_attr_with_span(attrs, "collection") {
-                        ognl_exprs.push(OgnlExpr {
-                            expr: coll,
-                            tag: "foreach".into(),
-                            range: idx.range(text, pos + rs, pos + re),
-                            in_foreach_vars: current_vars(&foreach_stack),
-                            in_bind_vars: bind_vars.clone(),
-                        });
-                    }
-                    foreach_stack.push(vars);
                 }
-                pos = tag_end;
-                text_seg_start = pos;
-                continue;
+            } else if tag_name == "foreach" && !self_closing {
+                let mut vars = Vec::new();
+                if let Some((item, _, _)) = extract_attr_with_span(attrs, "item") {
+                    vars.push(item);
+                }
+                if let Some((index, _, _)) = extract_attr_with_span(attrs, "index") {
+                    vars.push(index);
+                }
+                if let Some((coll, rs, re)) = extract_attr_with_span(attrs, "collection") {
+                    ognl_exprs.push(OgnlExpr {
+                        expr: coll,
+                        tag: "foreach".into(),
+                        range: idx.range(text, pos + rs, pos + re),
+                        in_foreach_vars: current_vars(&foreach_stack),
+                        in_bind_vars: bind_vars.clone(),
+                    });
+                }
+                foreach_stack.push(vars);
             }
+            pos = tag_end;
+            text_seg_start = pos;
+            continue;
         }
         pos += 1;
     }
 
     flush_sql_segment(text, idx, text_seg_start, body_end, &mut sql_text_ranges);
-    scan_params_in_slice(
-        text,
-        idx,
-        body_start,
-        body_end,
-        &[],
-        &bind_vars,
-        &mut params,
-    );
-    // Deduplicate params scanned inside CDATA vs body while preserving foreach scope from an exact pass
-    let mut final_params = Vec::new();
-    let mut seen_offsets = std::collections::BTreeSet::new();
-    // Re-scan text outside tags cleanly with foreach awareness:
-    let mut f_stack: Vec<Vec<String>> = Vec::new();
-    let mut b_vars: Vec<String> = Vec::new();
-    let mut p = body_start;
-    while p < body_end {
-        if text[p..body_end].starts_with("<!--") {
-            if let Some(end) = text[p + 4..body_end].find("-->") {
-                p += 4 + end + 3;
-                continue;
-            }
-            break;
-        }
-        if text[p..body_end].starts_with("<![CDATA[") {
-            let cs = p + 9;
-            if let Some(end) = text[cs..body_end].find("]]>") {
-                let ce = cs + end;
-                scan_params_in_slice(
-                    text,
-                    idx,
-                    cs,
-                    ce,
-                    &current_vars(&f_stack),
-                    &b_vars,
-                    &mut final_params,
-                );
-                p = ce + 3;
-                continue;
-            }
-        }
-        if text.as_bytes()[p] == b'<' {
-            if text[p..body_end].starts_with("</") {
-                if let Some(end) = text[p..body_end].find('>') {
-                    if text[p + 2..p + end].trim() == "foreach" {
-                        f_stack.pop();
-                    }
-                    p += end + 1;
-                    continue;
-                }
-            } else if let Some(tag_name) = read_tag_name(text, p + 1)
-                && let Some((self_closing, tag_end)) = find_tag_open_end(text, p)
-            {
-                let attrs = &text[p..tag_end.min(body_end)];
-                if tag_name == "bind"
-                    && let Some((name, _, _)) = extract_attr_with_span(attrs, "name")
-                {
-                    b_vars.push(name);
-                } else if tag_name == "foreach" && !self_closing {
-                    let mut vars = Vec::new();
-                    if let Some((item, _, _)) = extract_attr_with_span(attrs, "item") {
-                        vars.push(item);
-                    }
-                    if let Some((index, _, _)) = extract_attr_with_span(attrs, "index") {
-                        vars.push(index);
-                    }
-                    f_stack.push(vars);
-                }
-                p = tag_end.min(body_end);
-                continue;
-            }
-        }
-        if (text[p..body_end].starts_with("#{") || text[p..body_end].starts_with("${"))
-            && let Some(close) = text[p + 2..body_end].find('}')
-        {
-            let full_end = p + 2 + close + 1;
-            if seen_offsets.insert(p) {
-                if let Some(pr) = parse_param_ref(
-                    text,
-                    idx,
-                    p,
-                    full_end,
-                    &current_vars(&f_stack),
-                    &b_vars,
-                ) {
-                    final_params.push(pr);
-                }
-            }
-            p = full_end;
-            continue;
-        }
-        p += 1;
-    }
-    let _ = params;
-    (final_params, includes, ognl_exprs, sql_text_ranges)
+    (params, includes, ognl_exprs, sql_text_ranges)
 }
 
 fn current_vars(stack: &[Vec<String>]) -> Vec<String> {
@@ -516,19 +453,24 @@ fn scan_params_in_slice(
     bind_vars: &[String],
     out: &mut Vec<ParamRef>,
 ) {
+    let bytes = text.as_bytes();
     let mut i = start;
-    while i + 2 < end {
-        if text[i..end].starts_with("#{") || text[i..end].starts_with("${") {
-            if let Some(close) = text[i + 2..end].find('}') {
-                let full_end = i + 2 + close + 1;
-                if let Some(pr) =
-                    parse_param_ref(text, idx, i, full_end, foreach_vars, bind_vars)
-                {
-                    out.push(pr);
-                }
-                i = full_end;
-                continue;
+    while let Some(rel) = bytes[i..end].iter().position(|&b| b == b'#' || b == b'$') {
+        i += rel;
+        if i + 2 >= end {
+            break;
+        }
+        if (bytes[i..end].starts_with(b"#{") || bytes[i..end].starts_with(b"${"))
+            && let Some(close) = text[i + 2..end].find('}')
+        {
+            let full_end = i + 2 + close + 1;
+            if let Some(pr) =
+                parse_param_ref(text, idx, i, full_end, foreach_vars, bind_vars)
+            {
+                out.push(pr);
             }
+            i = full_end;
+            continue;
         }
         i += 1;
     }
@@ -620,16 +562,18 @@ fn parse_result_map(
     let mut prefix_stack: Vec<(String, String)> = Vec::new();
     let mut in_constructor = false;
     let mut in_discriminator = false;
+    let bytes = text.as_bytes();
     let mut pos = body_start;
-    while pos < body_end {
-        if text[pos..body_end].starts_with("<!--") {
+    while let Some(rel) = bytes[pos..body_end].iter().position(|&b| b == b'<') {
+        pos += rel;
+        if bytes[pos..body_end].starts_with(b"<!--") {
             if let Some(e) = text[pos + 4..body_end].find("-->") {
                 pos += 4 + e + 3;
                 continue;
             }
             break;
         }
-        if text[pos..body_end].starts_with("</") {
+        if bytes[pos..body_end].starts_with(b"</") {
             if let Some(tag) = read_tag_name(text, pos + 2) {
                 match tag.as_str() {
                     "constructor" => in_constructor = false,
@@ -650,9 +594,7 @@ fn parse_result_map(
             }
             break;
         }
-        if text.as_bytes()[pos] == b'<'
-            && !text[pos..body_end].starts_with("</")
-            && let Some(tag) = read_tag_name(text, pos + 1)
+        if let Some(tag) = read_tag_name(text, pos + 1)
             && let Some((tag_self_closing, tag_end)) = find_tag_open_end(text, pos)
         {
             let tag_end = tag_end.min(body_end);
@@ -888,14 +830,15 @@ pub fn wrap_cdata_comparison_edits(xml_text: &str, stmt: &XmlStatement) -> Vec<T
         let seg = &xml_text[seg_start..seg_end];
         let mut i = 0usize;
         let bytes = seg.as_bytes();
-        while i < bytes.len() {
-            if (seg[i..].starts_with("#{") || seg[i..].starts_with("${"))
+        while let Some(rel) = bytes[i..].iter().position(|&b| matches!(b, b'<' | b'#' | b'$')) {
+            i += rel;
+            if (bytes[i..].starts_with(b"#{") || bytes[i..].starts_with(b"${"))
                 && let Some(close) = seg[i + 2..].find('}')
             {
                 i += 2 + close + 1;
                 continue;
             }
-            if seg[i..].starts_with("<![CDATA[")
+            if bytes[i..].starts_with(b"<![CDATA[")
                 && let Some(close) = seg[i + 9..].find("]]>")
             {
                 i += 9 + close + 3;
@@ -1006,7 +949,7 @@ fn extract_attr_with_span(tag_open: &str, attr_name: &str) -> Option<(String, us
             i += 1;
             continue;
         }
-        if tag_open[i..].starts_with(attr_name) {
+        if bytes[i..].starts_with(attr_name.as_bytes()) {
             let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
             let after_name = i + attr_name.len();
             if prev_ok && after_name < bytes.len() {
@@ -1086,5 +1029,39 @@ mod tests {
         assert_eq!(stmt.params.len(), 2);
         assert!(stmt.params[1].in_foreach_vars.contains(&"item".to_owned()));
         assert!(!stmt.sql_text_ranges.is_empty());
+    }
+
+    #[test]
+    fn parses_xml_with_utf8_bom_and_chinese_comments_and_sql() {
+        let xml = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!-- 顶部中文注释 😀 -->\n\
+<mapper namespace=\"com.example.mapper.CnUserMapper\" data-note=\"中文属性\">\n\
+    <resultMap id=\"CnMap\" type=\"com.example.entity.CnUser\">\n\
+        <!-- 映射字段注释 -->\n\
+        <id column=\"id\" property=\"id\"/>\n\
+        <result column=\"status_name\" property=\"statusName\"/>\n\
+    </resultMap>\n\
+    <select id=\"findCn\" resultMap=\"CnMap\">\n\
+        <selectKey keyProperty=\"id\" resultType=\"long\" order=\"BEFORE\">SELECT 1</selectKey>\n\
+        <!-- 查询用户状态 -->\n\
+        SELECT * FROM cn_user\n\
+        <where>\n\
+            <if test=\"status != null\">\n\
+                AND status = '启用' AND age < 18 AND name = #{name} AND note = '${note}'\n\
+            </if>\n\
+        </where>\n\
+    </select>\n\
+</mapper>\n";
+        let parsed = parse_mybatis_xml("/p/CnUserMapper.xml", xml).unwrap();
+        assert_eq!(parsed.namespace, "com.example.mapper.CnUserMapper");
+        assert_eq!(parsed.result_maps.len(), 1);
+        assert_eq!(parsed.statements.len(), 1);
+        let stmt = &parsed.statements[0];
+        assert_eq!(stmt.select_keys.len(), 1);
+        assert_eq!(stmt.select_keys[0].key_property, "id");
+        assert_eq!(stmt.params.len(), 2);
+        let edits = wrap_cdata_comparison_edits(xml, stmt);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].text, "<![CDATA[<]]>");
     }
 }

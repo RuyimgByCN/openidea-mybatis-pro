@@ -7,25 +7,46 @@ use openidea_plugin::{Range, TextEdit};
 
 /// Parses a Java or Kotlin source file into Mapper interfaces and Entity/POJO classes.
 pub fn parse_jvm_source(path: &str, text: &str, language: &str) -> (Vec<MapperInterface>, Vec<EntityClass>) {
+    parse_jvm_source_filtered(path, text, language, true, true)
+}
+
+/// Selectively parses Mapper interfaces and/or Entity/POJO classes from a Java or Kotlin source file.
+pub fn parse_jvm_source_filtered(
+    path: &str,
+    text: &str,
+    language: &str,
+    parse_mappers: bool,
+    parse_entities: bool,
+) -> (Vec<MapperInterface>, Vec<EntityClass>) {
+    if !parse_mappers && !parse_entities {
+        return (Vec::new(), Vec::new());
+    }
     let (clean, _) = strip_bom(text);
     if clean.trim().is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let idx = LineIndex::new(text);
+    let decls = scan_type_declarations(text);
+    if decls.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
     let package = extract_package(clean);
     let imports = extract_imports(clean);
+    let mut idx_cache: Option<LineIndex> = None;
 
     let mut mappers = Vec::new();
     let mut entities = Vec::new();
 
-    for decl in scan_type_declarations(text) {
+    for decl in decls {
         if decl.kind == TypeKind::Interface {
-            if is_mybatis_mapper(&decl, text, &imports) {
-                let mapper = build_mapper(path, text, &idx, &package, &imports, language, &decl);
+            if parse_mappers && is_mybatis_mapper(&decl, text, &imports) {
+                let idx = idx_cache.get_or_insert_with(|| LineIndex::new(text));
+                let mapper = build_mapper(path, text, idx, &package, &imports, language, &decl);
                 mappers.push(mapper);
             }
-        } else if is_entity_candidate(&decl, text, &imports) {
-            let entity = build_entity(path, text, &idx, &package, &imports, language, &decl);
+        } else if parse_entities && is_entity_candidate(&decl, text, &imports) {
+            let idx = idx_cache.get_or_insert_with(|| LineIndex::new(text));
+            let entity = build_entity(path, text, idx, &package, &imports, language, &decl);
             entities.push(entity);
         }
     }
