@@ -452,11 +452,65 @@ impl MyBatisConfig {
 
 fn is_secret_param_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    matches!(lower.as_str(), "pwd" | "pass")
-        || lower.contains("password")
+    matches!(
+        lower.as_str(),
+        "pwd" | "pass" | "pw" | "apikey" | "api_key" | "api-key" | "credential" | "passphrase"
+    ) || lower.contains("password")
         || lower.contains("passwd")
         || lower.contains("secret")
         || lower.contains("token")
+}
+
+fn find_param_value_end(s: &str, val_start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = val_start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    // JDBC brace escaping (e.g. SQL Server `{PREFIX;SUFFIX}` with `}}` escaping a literal `}`).
+    if bytes[i] == b'{' {
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'}' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    // Quoted parameter values (honoring backslash escapes and doubled quotes).
+    if bytes[i] == b'\'' || bytes[i] == b'"' {
+        let q = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() {
+                    i += 1 + s[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                return bytes.len();
+            }
+            if bytes[i] == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    s[i..]
+        .find(|c: char| matches!(c, '&' | ';' | '#' | ')') || c.is_ascii_whitespace())
+        .map_or(s.len(), |rel| i + rel)
 }
 
 /// Redacts inline passwords across JDBC URL forms and returns `(sanitized_url, redacted)`.
@@ -464,32 +518,34 @@ pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
     let mut out = url.to_owned();
     let mut redacted = false;
 
-    // 1. Oracle JDBC inline credentials: `jdbc:oracle:<driver>:<user>/<pass>@<target>`.
-    if out.len() >= 12
-        && out.is_char_boundary(12)
-        && out[..12].eq_ignore_ascii_case("jdbc:oracle:")
-        && let Some(driver_colon_rel) = out[12..].find(':')
+    // 1. Oracle JDBC inline credentials: `jdbc:[<wrapper>:]oracle:<driver>:<user>/<pass>@<target>`.
+    let lower = out.to_ascii_lowercase();
+    if lower.starts_with("jdbc:")
+        && let Some(oracle_rel) = lower.find(":oracle:")
     {
-        let cred_start = 12 + driver_colon_rel + 1;
-        if cred_start < out.len()
-            && !out[cred_start..].starts_with('@')
-            && !out[cred_start..].starts_with("//")
-        {
-            let query_start = out[cred_start..]
-                .find(['?', '#'])
-                .map_or(out.len(), |r| cred_start + r);
-            let at_rel = out[cred_start..query_start]
-                .find("@//")
-                .or_else(|| out[cred_start..query_start].find("@("))
-                .or_else(|| out[cred_start..query_start].rfind('@'));
-            if let Some(at_rel) = at_rel {
-                let at_pos = cred_start + at_rel;
-                let cred_part = &out[cred_start..at_pos];
-                if let Some(sep_rel) = cred_part.find('/').or_else(|| cred_part.find(':')) {
-                    let secret_start = cred_start + sep_rel + 1;
-                    if secret_start < at_pos && &out[secret_start..at_pos] != "***" {
-                        out.replace_range(secret_start..at_pos, "***");
-                        redacted = true;
+        let after_oracle = oracle_rel + ":oracle:".len();
+        if let Some(driver_colon_rel) = out[after_oracle..].find(':') {
+            let cred_start = after_oracle + driver_colon_rel + 1;
+            if cred_start < out.len()
+                && !out[cred_start..].starts_with('@')
+                && !out[cred_start..].starts_with("//")
+            {
+                let query_start = out[cred_start..]
+                    .find(['?', '#'])
+                    .map_or(out.len(), |r| cred_start + r);
+                let at_rel = out[cred_start..query_start]
+                    .find("@//")
+                    .or_else(|| out[cred_start..query_start].find("@("))
+                    .or_else(|| out[cred_start..query_start].rfind('@'));
+                if let Some(at_rel) = at_rel {
+                    let at_pos = cred_start + at_rel;
+                    let cred_part = &out[cred_start..at_pos];
+                    if let Some(sep_rel) = cred_part.find('/').or_else(|| cred_part.find(':')) {
+                        let secret_start = cred_start + sep_rel + 1;
+                        if secret_start < at_pos && &out[secret_start..at_pos] != "***" {
+                            out.replace_range(secret_start..at_pos, "***");
+                            redacted = true;
+                        }
                     }
                 }
             }
@@ -513,14 +569,18 @@ pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
         }
     }
 
-    // 3. Key-value credential parameters after `?`, `&`, `;`, `:`, or `(`.
+    // 3. Key-value credential parameters after `?`, `&`, `;`, `:`, `(`, or `#`.
     let mut scan_from = 0usize;
     while scan_from < out.len() {
-        let Some(delim_rel) = out[scan_from..].find(['?', '&', ';', ':', '(']) else {
+        let Some(delim_rel) = out[scan_from..].find(['?', '&', ';', ':', '(', '#']) else {
             break;
         };
-        let key_start = scan_from + delim_rel + 1;
         let bytes = out.as_bytes();
+        let after_delim = scan_from + delim_rel + 1;
+        let mut key_start = after_delim;
+        while key_start < bytes.len() && matches!(bytes[key_start], b' ' | b'\t') {
+            key_start += 1;
+        }
         let mut key_end = key_start;
         while key_end < bytes.len()
             && (bytes[key_end].is_ascii_alphanumeric()
@@ -528,22 +588,29 @@ pub fn sanitize_datasource_url_with_flag(url: &str) -> (String, bool) {
         {
             key_end += 1;
         }
-        if key_end > key_start && key_end < bytes.len() && bytes[key_end] == b'=' {
+        let mut eq_pos = key_end;
+        while eq_pos < bytes.len() && matches!(bytes[eq_pos], b' ' | b'\t') {
+            eq_pos += 1;
+        }
+        if key_end > key_start && eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
             let key = &out[key_start..key_end];
             if is_secret_param_key(key) {
-                let val_start = key_end + 1;
-                let val_end = out[val_start..]
-                    .find(|c: char| matches!(c, '&' | ';' | '#' | ')') || c.is_ascii_whitespace())
-                    .map_or(out.len(), |rel| val_start + rel);
-                if val_start < val_end && &out[val_start..val_end] != "***" {
-                    out.replace_range(val_start..val_end, "***");
+                let val_start = eq_pos + 1;
+                let replace_start = val_start
+                    + out[val_start..]
+                        .bytes()
+                        .take_while(|&b| matches!(b, b' ' | b'\t'))
+                        .count();
+                let val_end = find_param_value_end(&out, val_start);
+                if replace_start < val_end && &out[replace_start..val_end] != "***" {
+                    out.replace_range(replace_start..val_end, "***");
                     redacted = true;
-                    scan_from = val_start + 3;
+                    scan_from = replace_start + 3;
                     continue;
                 }
             }
         }
-        scan_from = key_start;
+        scan_from = after_delim;
     }
 
     (out, redacted)

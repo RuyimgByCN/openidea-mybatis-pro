@@ -3048,4 +3048,86 @@ mod tests {
             ("jdbc:db2://host:50000/db:password=***;user=u;".into(), true)
         );
     }
+
+    #[test]
+    fn mcp_context_redacts_escaped_sqlserver_and_quoted_jdbc_passwords() {
+        let cases = [
+            (
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password={PREFIX_FAKE;SUFFIX_FAKE_SECRET}",
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password=***",
+                &["PREFIX_FAKE", "SUFFIX_FAKE_SECRET"][..],
+            ),
+            (
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password={PREFIX_FAKE}}MID;SUFFIX_FAKE_SECRET};encrypt=true",
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password=***;encrypt=true",
+                &["PREFIX_FAKE", "MID", "SUFFIX_FAKE_SECRET"][..],
+            ),
+            (
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password={BRACED_ONLY_SECRET};encrypt=true",
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password=***;encrypt=true",
+                &["BRACED_ONLY_SECRET"][..],
+            ),
+            (
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password=PLAIN_SQLSERVER_SECRET;encrypt=true",
+                "jdbc:sqlserver://localhost:1433;databaseName=demo;user=review;password=***;encrypt=true",
+                &["PLAIN_SQLSERVER_SECRET"][..],
+            ),
+        ];
+
+        for (raw_url, expected_url, forbidden_tokens) in cases {
+            let mock = MockHost::install();
+            mock.set_project_root(Some("/project"));
+            mock.add_file(
+                "/project/src/main/resources/application.properties",
+                &format!("spring.datasource.url={raw_url}\nspring.datasource.username=review\n"),
+            );
+
+            let mut plugin = MyBatisPlugin::default();
+            plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+            let inv = mock.invocation();
+
+            let ctx_raw = plugin.call("get_mybatis_context", "{}", &inv).unwrap();
+            for tok in forbidden_tokens {
+                assert!(!ctx_raw.contains(tok), "leaked `{tok}` in MCP context: {ctx_raw}");
+            }
+            let ctx_json: Value = serde_json::from_str(&ctx_raw).unwrap();
+            assert_eq!(ctx_json["config"]["datasourceUrl"], expected_url);
+            assert_eq!(ctx_json["config"]["hasDatasourcePassword"], true);
+
+            let snap_msg = json!({ "op": "rpc", "id": 1, "method": "getSnapshot", "params": {} }).to_string();
+            plugin
+                .handle("mybatis-pro", ViewEvent::Message(snap_msg), &inv)
+                .unwrap();
+            let (_, snap_raw) = mock.view_messages().last().cloned().unwrap();
+            for tok in forbidden_tokens {
+                assert!(!snap_raw.contains(tok), "leaked `{tok}` in view snapshot");
+            }
+        }
+
+        // Unclosed brace, quoted values with semicolons/escapes, and p6spy Oracle wrapper URLs.
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:sqlserver://localhost:1433;password={UNCLOSED_FAKE;TAIL_SECRET"
+            ),
+            ("jdbc:sqlserver://localhost:1433;password=***".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:mysql://localhost/db?password='QUOTED;SECRET\\'END'&user=u"
+            ),
+            ("jdbc:mysql://localhost/db?password=***&user=u".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:mysql://localhost/db?password=\"DQ;SECRET\"&user=u"
+            ),
+            ("jdbc:mysql://localhost/db?password=***&user=u".into(), true)
+        );
+        assert_eq!(
+            crate::model::sanitize_datasource_url_with_flag(
+                "jdbc:p6spy:oracle:thin:demo/WRAPPER_SECRET@localhost:1521:xe"
+            ),
+            ("jdbc:p6spy:oracle:thin:demo/***@localhost:1521:xe".into(), true)
+        );
+    }
 }
