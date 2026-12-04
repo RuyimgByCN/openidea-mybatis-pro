@@ -11,6 +11,9 @@ const MAX_SCAN_FILES_PER_GLOB: u32 = 800;
 const MAX_TOTAL_SCAN_FILES: usize = 1500;
 const MAX_SCAN_FILE_BYTES: usize = 512 * 1024;
 const AUTO_TASK_THRESHOLD: usize = 25;
+const MAX_CACHED_FILES: usize = 2_000;
+const MAX_RAW_SOURCE_BYTES: usize = 64 * 1024;
+const MAX_RAW_SOURCES: usize = 200;
 
 pub fn content_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -102,9 +105,10 @@ pub fn parse_file(path: &str, language: &str, text: &str) -> FileFacts {
             facts.mappers = mappers;
             facts.entities = entities;
             facts.mapper_scan_packages = extract_mapper_scan_packages(text);
-            if text.contains("QueryWrapper")
-                || text.contains("UpdateWrapper")
-                || text.contains("Wrappers.")
+            if text.len() <= MAX_RAW_SOURCE_BYTES
+                && (text.contains("QueryWrapper")
+                    || text.contains("UpdateWrapper")
+                    || text.contains("Wrappers."))
             {
                 facts.raw_source = Some(text.to_owned());
             }
@@ -112,7 +116,9 @@ pub fn parse_file(path: &str, language: &str, text: &str) -> FileFacts {
         "xml" => {
             if let Some(xml) = parse_mybatis_xml(path, text) {
                 facts.xml_mapper = Some(xml);
-                facts.raw_source = Some(text.to_owned());
+                if text.len() <= MAX_RAW_SOURCE_BYTES {
+                    facts.raw_source = Some(text.to_owned());
+                }
             } else if let Some(cfg) = parse_mybatis_config_xml(text) {
                 facts.mybatis_config = Some(cfg);
             }
@@ -144,8 +150,33 @@ impl ProjectCache {
             })
     }
 
-    pub fn insert_file_facts(&mut self, root: &str, path: &str, hash: u64, facts: FileFacts) {
+    pub fn insert_file_facts(&mut self, root: &str, path: &str, hash: u64, mut facts: FileFacts) {
         let model = self.get_or_init(root);
+        if facts.is_empty() {
+            let removed = model.files.remove(path).is_some();
+            model.file_hashes.remove(path);
+            if removed {
+                model.lookup_dirty = true;
+            }
+            return;
+        }
+        if facts.raw_source.is_some() {
+            let raw_count = model
+                .files
+                .iter()
+                .filter(|(p, f)| p.as_str() != path && f.raw_source.is_some())
+                .count();
+            if raw_count >= MAX_RAW_SOURCES {
+                facts.raw_source = None;
+            }
+        }
+        let is_core = !facts.mappers.is_empty()
+            || facts.xml_mapper.is_some()
+            || facts.mybatis_config.is_some()
+            || !facts.ddl_tables.is_empty();
+        if !model.files.contains_key(path) && model.files.len() >= MAX_CACHED_FILES && !is_core {
+            return;
+        }
         model.files.insert(path.to_owned(), facts);
         model.file_hashes.insert(path.to_owned(), hash);
         model.lookup_dirty = true;
@@ -309,31 +340,36 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
         return edges;
     }
     let lang = detect_language_from_path(&doc.path);
+    if !matches!(lang, "java" | "kotlin" | "xml") || !prefilter_relevant(lang, &doc.text) {
+        return edges;
+    }
     let root = host::project_of(&doc.path)
         .and_then(|p| p.root().ok())
         .unwrap_or_else(|| cache.resolve_root_for_doc(&doc.path));
 
-    let facts = parse_file(&doc.path, lang, &doc.text);
+    let mut facts = parse_file(&doc.path, lang, &doc.text);
+    // Background DocumentIndexer never needs full raw source retained in WASM memory.
+    facts.raw_source = None;
 
     for mapper in &facts.mappers {
         // Class definition & marker to XML namespace
         edges.definitions.push(Anchor {
-            key: format!("mb:ns:{}", mapper.fqn),
+            key: format!("mb-java#ns:{}", mapper.fqn),
+            range: mapper.name_range,
+        });
+        let xml_ns_key = format!("mb-xml#ns:{}", mapper.fqn);
+        edges.references.push(Anchor {
+            key: xml_ns_key.clone(),
             range: mapper.name_range,
         });
         edges.markers.push(Anchor {
-            key: format!("mb-xml#ns:{}", mapper.fqn),
+            key: xml_ns_key,
             range: mapper.name_range,
-        });
-        edges.aliases.push(Alias {
-            prefix: format!("mb-xml#ns:{}", mapper.fqn),
-            target: format!("mb:xml-ns:{}", mapper.fqn),
         });
 
         for method in &mapper.methods {
-            let java_key = format!("mb:java:{}#{}", mapper.fqn, method.name);
-            let xml_key = format!("mb:xml:{}#{}", mapper.fqn, method.name);
-            let marker_key = format!("mb-xml#{}#{}", mapper.fqn, method.name);
+            let java_key = format!("mb-java#{}::{}", mapper.fqn, method.name);
+            let xml_key = format!("mb-xml#{}::{}", mapper.fqn, method.name);
 
             edges.definitions.push(Anchor {
                 key: java_key,
@@ -345,18 +381,14 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                 range: method.name_range,
             });
             edges.markers.push(Anchor {
-                key: marker_key.clone(),
+                key: xml_key,
                 range: method.name_range,
-            });
-            edges.aliases.push(Alias {
-                prefix: marker_key,
-                target: xml_key,
             });
 
             // Parameter definitions
             for p in &method.params {
                 let pkey = format!(
-                    "mb:param:{}#{}#{}",
+                    "mb-param#{}::{}::{}",
                     mapper.fqn,
                     method.name,
                     p.effective_mybatis_name()
@@ -373,11 +405,11 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
     for entity in &facts.entities {
         for field in &entity.fields {
             edges.definitions.push(Anchor {
-                key: format!("mb:field:{}#{}", entity.fqn, field.name),
+                key: format!("mb-field#{}::{}", entity.fqn, field.name),
                 range: field.name_range,
             });
             edges.definitions.push(Anchor {
-                key: format!("mb:field-simple:{}#{}", entity.simple_name, field.name),
+                key: format!("mb-field-simple#{}::{}", entity.simple_name, field.name),
                 range: field.name_range,
             });
         }
@@ -385,58 +417,51 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
 
     if let Some(xml) = &facts.xml_mapper {
         let ns = &xml.namespace;
+        let java_ns_key = format!("mb-java#ns:{ns}");
         edges.definitions.push(Anchor {
-            key: format!("mb:xml-ns:{ns}"),
+            key: format!("mb-xml#ns:{ns}"),
             range: xml.namespace_range,
         });
         edges.references.push(Anchor {
-            key: format!("mb:ns:{ns}"),
+            key: java_ns_key.clone(),
             range: xml.namespace_range,
         });
         edges.markers.push(Anchor {
-            key: format!("mb-java#ns:{ns}"),
+            key: java_ns_key,
             range: xml.namespace_range,
-        });
-        edges.aliases.push(Alias {
-            prefix: format!("mb-java#ns:{ns}"),
-            target: format!("mb:ns:{ns}"),
         });
 
         for frag in &xml.sql_fragments {
             edges.definitions.push(Anchor {
-                key: format!("mb:sql:{ns}#{}", frag.id),
+                key: format!("mb-sql#{ns}::{}", frag.id),
                 range: frag.id_range,
             });
             edges.definitions.push(Anchor {
-                key: format!("mb:sql-local:{}#{}", xml.path, frag.id),
+                key: format!("mb-sql-local#{}::{}", xml.path, frag.id),
                 range: frag.id_range,
             });
         }
 
         for rm in &xml.result_maps {
             edges.definitions.push(Anchor {
-                key: format!("mb:rmap:{ns}#{}", rm.id),
+                key: format!("mb-rmap#{ns}::{}", rm.id),
                 range: rm.id_range,
             });
             if let Some(ext) = &rm.extends
                 && let Some(ext_range) = rm.extends_range
             {
-                let ext_key = if ext.contains('.') {
-                    format!("mb:rmap:{}", ext.replacen('.', "#", 1))
+                let ext_key = if let Some((ens, eid)) = ext.rsplit_once('.') {
+                    format!("mb-rmap#{ens}::{eid}")
                 } else {
-                    format!("mb:rmap:{ns}#{ext}")
+                    format!("mb-rmap#{ns}::{ext}")
                 };
                 edges.references.push(Anchor {
                     key: ext_key.clone(),
                     range: ext_range,
                 });
                 edges.markers.push(Anchor {
-                    key: format!("mb-rmap#{}", ext),
+                    key: ext_key,
                     range: ext_range,
-                });
-                edges.aliases.push(Alias {
-                    prefix: format!("mb-rmap#{}", ext),
-                    target: ext_key,
                 });
             }
             for entry in rm
@@ -451,9 +476,9 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                     && entry.column_prefix.is_none()
                 {
                     let key = if rm.type_name.contains('.') {
-                        format!("mb:field:{}#{}", rm.type_name, entry.property)
+                        format!("mb-field#{}::{}", rm.type_name, entry.property)
                     } else {
-                        format!("mb:field-simple:{}#{}", rm.type_name, entry.property)
+                        format!("mb-field-simple#{}::{}", rm.type_name, entry.property)
                     };
                     edges.references.push(Anchor { key, range: pr });
                 }
@@ -461,9 +486,9 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
             for nested in &rm.nested {
                 if let (Some(sel), Some(sr)) = (&nested.select, nested.select_range) {
                     let target_key = if let Some((target_ns, target_id)) = sel.rsplit_once('.') {
-                        format!("mb:xml:{target_ns}#{target_id}")
+                        format!("mb-xml#{target_ns}::{target_id}")
                     } else {
-                        format!("mb:xml:{ns}#{sel}")
+                        format!("mb-xml#{ns}::{sel}")
                     };
                     edges.references.push(Anchor {
                         key: target_key,
@@ -474,9 +499,8 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
         }
 
         for stmt in &xml.statements {
-            let xml_key = format!("mb:xml:{ns}#{}", stmt.id);
-            let java_key = format!("mb:java:{ns}#{}", stmt.id);
-            let marker_key = format!("mb-java#{ns}#{}", stmt.id);
+            let xml_key = format!("mb-xml#{ns}::{}", stmt.id);
+            let java_key = format!("mb-java#{ns}::{}", stmt.id);
 
             edges.definitions.push(Anchor {
                 key: xml_key,
@@ -487,21 +511,17 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                 range: stmt.id_range,
             });
             edges.markers.push(Anchor {
-                key: marker_key.clone(),
+                key: java_key,
                 range: stmt.id_range,
-            });
-            edges.aliases.push(Alias {
-                prefix: marker_key,
-                target: java_key,
             });
 
             if let Some(rm) = &stmt.result_map
                 && let Some(rm_range) = stmt.result_map_range
             {
                 let rm_key = if let Some((rns, rid)) = rm.rsplit_once('.') {
-                    format!("mb:rmap:{rns}#{rid}")
+                    format!("mb-rmap#{rns}::{rid}")
                 } else {
-                    format!("mb:rmap:{ns}#{rm}")
+                    format!("mb-rmap#{ns}::{rm}")
                 };
                 edges.references.push(Anchor {
                     key: rm_key,
@@ -511,22 +531,17 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
 
             for inc in &stmt.includes {
                 let sql_key = if let Some((ins, iid)) = inc.refid.rsplit_once('.') {
-                    format!("mb:sql:{ins}#{iid}")
+                    format!("mb-sql#{ins}::{iid}")
                 } else {
-                    format!("mb:sql:{ns}#{}", inc.refid)
+                    format!("mb-sql#{ns}::{}", inc.refid)
                 };
                 edges.references.push(Anchor {
                     key: sql_key.clone(),
                     range: inc.range,
                 });
-                let mkey = format!("mb-sql#{}", inc.refid);
                 edges.markers.push(Anchor {
-                    key: mkey.clone(),
+                    key: sql_key,
                     range: inc.range,
-                });
-                edges.aliases.push(Alias {
-                    prefix: mkey,
-                    target: sql_key,
                 });
             }
 
@@ -536,7 +551,7 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                     && !param.in_bind_vars.contains(&param.root_name)
                 {
                     edges.references.push(Anchor {
-                        key: format!("mb:param:{ns}#{}#{}", stmt.id, param.root_name),
+                        key: format!("mb-param#{ns}::{}::{}", stmt.id, param.root_name),
                         range: param.inner_range,
                     });
                 }
@@ -546,7 +561,7 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                 for root_var in crate::dynamic_sql::extract_ognl_root_vars(&ognl.expr) {
                     if !ognl.in_foreach_vars.contains(&root_var) {
                         edges.references.push(Anchor {
-                            key: format!("mb:param:{ns}#{}#{root_var}", stmt.id),
+                            key: format!("mb-param#{ns}::{}::{root_var}", stmt.id),
                             range: ognl.range,
                         });
                     }
@@ -568,9 +583,9 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                     let field_name = part.rsplit('.').next().unwrap_or(part);
                     if let Some(pt) = &stmt.parameter_type {
                         let fkey = if pt.contains('.') {
-                            format!("mb:field:{pt}#{field_name}")
+                            format!("mb-field#{pt}::{field_name}")
                         } else {
-                            format!("mb:field-simple:{pt}#{field_name}")
+                            format!("mb-field-simple#{pt}::{field_name}")
                         };
                         edges.references.push(Anchor {
                             key: fkey,
@@ -578,7 +593,7 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                         });
                     }
                     edges.references.push(Anchor {
-                        key: format!("mb:param:{ns}#{}#{field_name}", stmt.id),
+                        key: format!("mb-param#{ns}::{}::{field_name}", stmt.id),
                         range: kp_range,
                     });
                 }
@@ -586,8 +601,80 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
         }
     }
 
-    cache.insert_file_facts(&root, &doc.path, content_hash(&doc.text), facts);
+    sanitize_index_edges(&doc.text, &mut edges);
+    let cache_relevant = !facts.mappers.is_empty()
+        || facts.xml_mapper.is_some()
+        || facts.mybatis_config.is_some()
+        || !facts.mapper_scan_packages.is_empty()
+        || facts.entities.iter().any(|e| {
+            !e.comment.is_empty() || e.type_alias.is_some() || e.fields.iter().any(|f| f.is_pk)
+        });
+    if cache_relevant {
+        cache.insert_file_facts(&root, &doc.path, content_hash(&doc.text), facts);
+    }
     edges
+}
+
+fn sanitize_index_edges(text: &str, edges: &mut Edges) {
+    const MAX_HOST_EDGES: usize = 4096;
+    const MAX_HOST_ALIASES: usize = 256;
+    const MAX_HOST_OUTPUT_BYTES: usize = 200_000;
+
+    // Match `crates/ide-host/src/plugins/navigation.rs:238,126-129`.
+    let lines: Vec<usize> = text.split('\n').map(|l| l.encode_utf16().count()).collect();
+    let valid_anchor = |a: &Anchor| {
+        if a.key.is_empty() || a.key.len() > 1024 {
+            return false;
+        }
+        let s = a.range.start;
+        let e = a.range.end;
+        let s_ok = lines.get(s.line as usize).is_some_and(|&len| (s.character as usize) <= len);
+        let e_ok = lines.get(e.line as usize).is_some_and(|&len| (e.character as usize) <= len);
+        s_ok && e_ok && (s.line, s.character) <= (e.line, e.character)
+    };
+
+    edges.definitions.retain(valid_anchor);
+    edges.references.retain(valid_anchor);
+    edges.markers.retain(valid_anchor);
+    edges.aliases.retain(|a: &Alias| {
+        a.prefix.ends_with('#')
+            && a.target.ends_with('#')
+            && a.prefix.len() <= 1024
+            && a.target.len() <= 1024
+    });
+
+    edges.aliases.truncate(MAX_HOST_ALIASES);
+    edges.definitions.truncate(MAX_HOST_EDGES);
+    let rem_refs = MAX_HOST_EDGES.saturating_sub(edges.definitions.len());
+    edges.references.truncate(rem_refs);
+    edges.markers.truncate(MAX_HOST_EDGES);
+
+    let total_bytes = |ed: &Edges| -> usize {
+        ed.definitions
+            .iter()
+            .chain(&ed.references)
+            .chain(&ed.markers)
+            .map(|a| a.key.len().saturating_add(32))
+            .sum::<usize>()
+            .saturating_add(
+                ed.aliases
+                    .iter()
+                    .map(|a| a.prefix.len() + a.target.len())
+                    .sum::<usize>(),
+            )
+    };
+    while total_bytes(edges) > MAX_HOST_OUTPUT_BYTES {
+        if !edges.references.is_empty() {
+            edges.references.pop();
+        } else if !edges.markers.is_empty() {
+            edges.markers.pop();
+        } else if !edges.definitions.is_empty() {
+            edges.definitions.pop();
+        } else {
+            edges.aliases.clear();
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -595,18 +682,133 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
 
+    fn assert_valid_host_edges(text: &str, edges: &Edges) {
+        let lines: Vec<usize> = text.split('\n').map(|l| l.encode_utf16().count()).collect();
+        let output_bytes: usize = edges
+            .definitions
+            .iter()
+            .chain(&edges.references)
+            .chain(&edges.markers)
+            .map(|a| a.key.len().saturating_add(32))
+            .sum::<usize>()
+            .saturating_add(
+                edges
+                    .aliases
+                    .iter()
+                    .map(|a| a.prefix.len() + a.target.len())
+                    .sum::<usize>(),
+            );
+        assert!(output_bytes <= 200_000, "output_bytes too large: {output_bytes}");
+        assert!(edges.aliases.len() <= 256);
+        for a in &edges.aliases {
+            assert!(a.prefix.ends_with('#') && a.prefix.len() <= 1024);
+            assert!(a.target.ends_with('#') && a.target.len() <= 1024);
+        }
+        assert!(edges.definitions.len() + edges.references.len() <= 4096);
+        assert!(edges.markers.len() <= 4096);
+        for a in edges
+            .definitions
+            .iter()
+            .chain(&edges.references)
+            .chain(&edges.markers)
+        {
+            assert!(!a.key.is_empty() && a.key.len() <= 1024);
+            let s = a.range.start;
+            let e = a.range.end;
+            assert!(lines.get(s.line as usize).is_some_and(|&len| (s.character as usize) <= len));
+            assert!(lines.get(e.line as usize).is_some_and(|&len| (e.character as usize) <= len));
+            assert!((s.line, s.character) <= (e.line, e.character));
+        }
+    }
+
     #[test]
     fn document_indexer_emits_edges_without_scanning_project() {
         let _mock = MockHost::install();
         let mut cache = ProjectCache::default();
+        let java_text = "\u{FEFF}package com.example;\r\nimport org.apache.ibatis.annotations.Mapper;\r\n// 中文注释 😀\r\n@Mapper\r\npublic interface UserMapper { User findById(Long id); }\r\n";
         let doc = IndexDoc {
             path: "/proj/src/main/java/com/example/UserMapper.java".into(),
-            text: "package com.example;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface UserMapper { User findById(Long id); }\n".into(),
+            text: java_text.into(),
             symbols: Vec::new(),
         };
         let edges = build_document_index_edges(&mut cache, &doc);
-        assert!(!edges.definitions.is_empty());
-        assert!(!edges.markers.is_empty());
+        assert_valid_host_edges(&doc.text, &edges);
+        assert!(edges.aliases.is_empty());
+        assert!(edges.definitions.iter().any(|d| d.key == "mb-java#com.example.UserMapper::findById"));
+        assert!(edges.references.iter().any(|r| r.key == "mb-xml#com.example.UserMapper::findById"));
+        assert!(edges.markers.iter().any(|m| m.key == "mb-xml#com.example.UserMapper::findById"));
         assert!(!cache.projects.values().next().unwrap().scanned);
+
+        let xml_text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<mapper namespace=\"com.example.UserMapper\">\r\n  <sql id=\"Cols\">id</sql>\r\n  <resultMap id=\"BaseMap\" type=\"com.example.User\" extends=\"OtherMap\">\r\n    <id column=\"id\" property=\"id\"/>\r\n  </resultMap>\r\n  <select id=\"findById\" resultMap=\"BaseMap\">SELECT <include refid=\"Cols\"/> FROM user WHERE id = #{id}</select>\r\n</mapper>\r\n";
+        let xml_doc = IndexDoc {
+            path: "/proj/src/main/resources/mapper/UserMapper.xml".into(),
+            text: xml_text.into(),
+            symbols: Vec::new(),
+        };
+        let xml_edges = build_document_index_edges(&mut cache, &xml_doc);
+        assert_valid_host_edges(&xml_doc.text, &xml_edges);
+        assert!(xml_edges.aliases.is_empty());
+        assert!(xml_edges.definitions.iter().any(|d| d.key == "mb-xml#com.example.UserMapper::findById"));
+        assert!(xml_edges.references.iter().any(|r| r.key == "mb-java#com.example.UserMapper::findById"));
+        assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-java#")));
+        assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-sql#")));
+        assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-rmap#")));
+
+        // Large 300-method DAO stays well within host anchor limits and valid UTF-16 ranges.
+        let mut big = String::from("package com.winchannel.dw.core;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface MetadataDao {\n");
+        for i in 0..300 {
+            big.push_str(&format!("    String findRow{i}(@org.apache.ibatis.annotations.Param(\"id\") Long id);\n"));
+        }
+        big.push_str("}\n");
+        let big_doc = IndexDoc {
+            path: "/proj/dw/src/main/java/com/winchannel/dw/core/MetadataDao.java".into(),
+            text: big,
+            symbols: Vec::new(),
+        };
+        let big_edges = build_document_index_edges(&mut cache, &big_doc);
+        assert_valid_host_edges(&big_doc.text, &big_edges);
+        assert!(big_edges.definitions.iter().any(|d| d.key == "mb-java#com.winchannel.dw.core.MetadataDao::findRow299"));
+
+        // Non-java/kt/xml files emit zero edges cleanly.
+        let sql_edges = build_document_index_edges(
+            &mut cache,
+            &IndexDoc {
+                path: "/proj/schema.sql".into(),
+                text: "CREATE TABLE t (id BIGINT);".into(),
+                symbols: Vec::new(),
+            },
+        );
+        assert!(sql_edges.definitions.is_empty() && sql_edges.references.is_empty() && sql_edges.markers.is_empty());
+
+        // Memory-bounding stress test: 2,500 plain Java classes + 50 Mappers stays within MAX_CACHED_FILES with 0 raw_source.
+        let mut stress_cache = ProjectCache::default();
+        for i in 0..2500 {
+            let pojo = format!("package com.big.dto;\npublic class Dto{i} {{\n    private String name;\n}}\n");
+            let e = build_document_index_edges(
+                &mut stress_cache,
+                &IndexDoc {
+                    path: format!("/project/src/Dto{i}.java"),
+                    text: pojo.clone(),
+                    symbols: Vec::new(),
+                },
+            );
+            assert_valid_host_edges(&pojo, &e);
+        }
+        for i in 0..50 {
+            let m = format!("package com.big.mapper;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface BigMapper{i} {{\n    String getOne(Long id);\n}}\n");
+            let e = build_document_index_edges(
+                &mut stress_cache,
+                &IndexDoc {
+                    path: format!("/project/src/BigMapper{i}.java"),
+                    text: m.clone(),
+                    symbols: Vec::new(),
+                },
+            );
+            assert_valid_host_edges(&m, &e);
+        }
+        let model = stress_cache.projects.get("/project").expect("stress project model");
+        assert!(model.files.len() <= MAX_CACHED_FILES, "cache grew too large: {}", model.files.len());
+        assert_eq!(model.files.values().filter(|f| f.raw_source.is_some()).count(), 0);
+        assert_eq!(model.files.len(), 50);
     }
 }

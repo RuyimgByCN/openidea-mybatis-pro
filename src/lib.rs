@@ -382,12 +382,122 @@ impl MyBatisPlugin {
     }
 
     fn build_snapshot(&mut self, root: &str) -> Value {
+        const MAX_SNAPSHOT_ITEMS: usize = 400;
+        const MAX_BODY_CHARS: usize = 2048;
+
+        fn truncate_text(s: &str, max_bytes: usize) -> String {
+            if s.len() <= max_bytes {
+                return s.to_owned();
+            }
+            let cut = s.floor_char_boundary(max_bytes);
+            format!("{}...", &s[..cut])
+        }
+
         let model = self.cache.get_or_init(root);
-        let issues = inspect_project(model, None);
-        let mappers = model.all_mappers();
-        let xmls = model.all_xmls();
-        let entities = model.all_entities();
-        let tables = model.all_tables();
+        let mut issues = inspect_project(model, None);
+        issues.truncate(MAX_SNAPSHOT_ITEMS);
+
+        let mappers: Vec<Value> = model
+            .all_mappers()
+            .into_iter()
+            .take(MAX_SNAPSHOT_ITEMS)
+            .map(|m| {
+                json!({
+                    "fqn": m.fqn,
+                    "simpleName": m.simple_name,
+                    "path": m.path,
+                    "language": m.language,
+                    "framework": m.framework.as_str(),
+                    "entityType": m.entity_type,
+                    "line": m.line,
+                    "nameRange": m.name_range,
+                    "methods": m.methods.into_iter().map(|mm| json!({
+                        "name": mm.name,
+                        "line": mm.line,
+                        "returnType": mm.return_type,
+                        "nameRange": mm.name_range,
+                        "params": mm.params.into_iter().map(|p| json!({
+                            "name": p.name,
+                            "paramAnnotation": p.param_annotation,
+                            "javaType": p.java_type,
+                        })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let xmls: Vec<Value> = model
+            .all_xmls()
+            .into_iter()
+            .take(MAX_SNAPSHOT_ITEMS)
+            .map(|x| {
+                json!({
+                    "path": x.path,
+                    "namespace": x.namespace,
+                    "statements": x.statements.into_iter().map(|s| json!({
+                        "id": s.id,
+                        "kind": s.kind.tag_name(),
+                        "line": s.line,
+                        "idRange": s.id_range,
+                        "resultMap": s.result_map,
+                        "resultType": s.result_type,
+                        "rawBody": truncate_text(&s.raw_body, MAX_BODY_CHARS),
+                    })).collect::<Vec<_>>(),
+                    "resultMaps": x.result_maps.into_iter().map(|r| json!({
+                        "id": r.id,
+                        "typeName": r.type_name,
+                    })).collect::<Vec<_>>(),
+                    "sqlFragments": x.sql_fragments.into_iter().map(|f| json!({
+                        "id": f.id,
+                        "body": truncate_text(&f.body, MAX_BODY_CHARS),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let entities: Vec<Value> = model
+            .all_entities()
+            .into_iter()
+            .take(MAX_SNAPSHOT_ITEMS)
+            .map(|e| {
+                json!({
+                    "fqn": e.fqn,
+                    "simpleName": e.simple_name,
+                    "path": e.path,
+                    "tableName": e.table_name,
+                    "fields": e.fields.into_iter().map(|f| json!({
+                        "name": f.name,
+                        "columnName": f.column_name,
+                        "javaType": f.java_type,
+                        "isPk": f.is_pk,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let tables: Vec<Value> = model
+            .all_tables()
+            .into_iter()
+            .take(MAX_SNAPSHOT_ITEMS)
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "dialect": t.dialect,
+                    "comment": t.comment,
+                    "source": t.source,
+                    "columns": t.columns.into_iter().map(|c| json!({
+                        "name": c.name,
+                        "sqlType": c.sql_type,
+                        "javaType": c.java_type,
+                        "javaField": c.java_field,
+                        "isPk": c.is_pk,
+                        "nullable": c.nullable,
+                        "comment": c.comment,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
         let config = model.merged_config.sanitized();
         let detected_frameworks = model.detected_frameworks.clone();
 

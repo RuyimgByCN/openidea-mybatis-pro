@@ -12,8 +12,8 @@ pub fn parse_jvm_source(path: &str, text: &str, language: &str) -> (Vec<MapperIn
         return (Vec::new(), Vec::new());
     }
     let idx = LineIndex::new(text);
-    let package = extract_package(text);
-    let imports = extract_imports(text);
+    let package = extract_package(clean);
+    let imports = extract_imports(clean);
 
     let mut mappers = Vec::new();
     let mut entities = Vec::new();
@@ -168,13 +168,26 @@ fn scan_type_declarations(text: &str) -> Vec<TypeDecl> {
                 }
             }
         }
-        i += 1;
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
 
     out
 }
 
+fn slice_inclusive(text: &str, start: usize, end_incl: usize) -> &str {
+    let s = text.floor_char_boundary(start.min(text.len()));
+    let e = if end_incl < text.len() {
+        text.ceil_char_boundary(end_incl + 1).min(text.len())
+    } else {
+        text.len()
+    };
+    if s <= e { &text[s..e] } else { "" }
+}
+
 fn match_type_keyword(text: &str, pos: usize) -> Option<(TypeKind, usize)> {
+    if !text.is_char_boundary(pos) {
+        return None;
+    }
     let bytes = text.as_bytes();
     if pos > 0 && is_ident_byte(bytes[pos - 1]) {
         return None;
@@ -212,7 +225,8 @@ fn find_type_body(text: &str, from: usize) -> Option<(usize, usize, usize)> {
             continue;
         }
         if bytes[i] == b'{' {
-            let body_end = find_matching_brace(text, i).unwrap_or(bytes.len() - 1);
+            let body_end = find_matching_brace(text, i)
+                .unwrap_or_else(|| text.floor_char_boundary(bytes.len().saturating_sub(1)));
             return Some((i, i, body_end));
         }
         if bytes[i] == b';' {
@@ -296,7 +310,7 @@ fn is_mybatis_mapper(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
     {
         return true;
     }
-    let body = &text[decl.body_start..=decl.body_end];
+    let body = slice_inclusive(text, decl.body_start, decl.body_end);
     if body.contains("@Select")
         || body.contains("@Insert")
         || body.contains("@Update")
@@ -337,7 +351,7 @@ fn is_entity_candidate(decl: &TypeDecl, text: &str, imports: &[String]) -> bool 
     }) {
         return true;
     }
-    let body = &text[decl.body_start..=decl.body_end];
+    let body = slice_inclusive(text, decl.body_start, decl.body_end);
     body.contains("@TableId") || body.contains("@TableField") || body.contains("private ")
         || body.contains("val ") || body.contains("var ")
 }
@@ -579,7 +593,7 @@ fn parse_kotlin_methods(
     body_end: usize,
 ) -> Vec<MapperMethod> {
     let mut methods = Vec::new();
-    let body = &text[body_start..=body_end];
+    let body = slice_inclusive(text, body_start, body_end);
     let mut search_from = 0usize;
     while let Some(rel) = body[search_from..].find("fun ") {
         let kw_pos = body_start + search_from + rel;
@@ -598,7 +612,8 @@ fn parse_kotlin_methods(
                         text,
                         idx,
                     );
-                    let after_paren = &text[close_paren + 1..body_end];
+                    let safe_body_end = text.floor_char_boundary(body_end).max(close_paren + 1);
+                    let after_paren = &text[close_paren + 1..safe_body_end];
                     let (return_type, end_off, is_default) =
                         parse_kotlin_return_and_end(after_paren, close_paren + 1);
                     let name_range = idx.range(text, name_start, name_end);
@@ -957,7 +972,7 @@ fn parse_record_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec<Enti
 
 fn parse_java_entity_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec<EntityField> {
     let mut fields = Vec::new();
-    let body = &text[decl.body_start..=decl.body_end];
+    let body = slice_inclusive(text, decl.body_start, decl.body_end);
     let mut depth = 0i32;
     let mut stmt_start = 1usize;
     let bytes = body.as_bytes();
@@ -1144,7 +1159,7 @@ fn parse_kotlin_entity_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> V
             });
         }
     }
-    let body = &text[decl.body_start..=decl.body_end];
+    let body = slice_inclusive(text, decl.body_start, decl.body_end);
     for line in body.lines() {
         let t = line.trim();
         if (t.starts_with("var ") || t.starts_with("val "))
@@ -1429,13 +1444,15 @@ fn extract_string_literals_with_spans(s: &str) -> Vec<(String, usize, usize)> {
             let mut val = String::new();
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    match bytes[i + 1] {
-                        b'n' => val.push('\n'),
-                        b't' => val.push('\t'),
-                        b'r' => {}
-                        other => val.push(other as char),
+                    let next_ch = s[i + 1..].chars().next();
+                    match next_ch {
+                        Some('n') => val.push('\n'),
+                        Some('t') => val.push('\t'),
+                        Some('r') => {}
+                        Some(other) => val.push(other),
+                        None => {}
                     }
-                    i += 2;
+                    i += 1 + next_ch.map_or(0, char::len_utf8);
                 } else if bytes[i] == b'"' {
                     let content_end = i;
                     i += 1;
@@ -1465,8 +1482,9 @@ fn first_string_literal_with_span(s: &str) -> Option<(String, usize, usize)> {
     let mut val = String::new();
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            val.push(bytes[i + 1] as char);
-            i += 2;
+            let ch = s[i + 1..].chars().next()?;
+            val.push(ch);
+            i += 1 + ch.len_utf8();
         } else if bytes[i] == b'"' {
             return Some((val, open + 1, i));
         } else {
@@ -1556,7 +1574,8 @@ fn skip_quoted(s: &str, pos: usize) -> usize {
     let mut i = pos + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            let step = s[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + step;
         } else if bytes[i] == quote {
             return i + 1;
         } else {

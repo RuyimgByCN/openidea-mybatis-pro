@@ -1,6 +1,6 @@
 [package]
 name = "openidea-mybatis-pro"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 description = "Full MyBatisCodeHelperPro suite for OpenIDEA: Mapper↔XML navigation & refactoring, method-name-to-SQL completion & generation, OGNL & dynamic SQL evaluation, CRUD & incremental code generation, Java→DDL, SQL→ResultMap/Code, JOIN builder, TestCase & Mock data generation, MyBatis SQL Log → executable SQL, inspections, MCP tools, AI Skill/Prompts, and optional pure-Java SQL capture agent."
 license = "Apache-2.0"
@@ -20,8 +20,8 @@ serde_yaml_ng = "0.10"
 
 [profile.release]
 opt-level = "s"
-# Use LTO + codegen-units = 1 with `providers` registered before `completion_list` for deterministic linking.
-lto = true
+# Keep LTO disabled so wit-bindgen 0.63 component metadata sections stay in link order.
+lto = false
 strip = true
 codegen-units = 1
 panic = "abort"

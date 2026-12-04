@@ -648,6 +648,18 @@ pub struct FileFacts {
     pub raw_source: Option<String>,
 }
 
+impl FileFacts {
+    pub fn is_empty(&self) -> bool {
+        self.mappers.is_empty()
+            && self.entities.is_empty()
+            && self.xml_mapper.is_none()
+            && self.ddl_tables.is_empty()
+            && self.mybatis_config.is_none()
+            && self.mapper_scan_packages.is_empty()
+            && self.raw_source.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectionItem {
@@ -761,8 +773,50 @@ impl MyBatisProjectModel {
             }
         }
         // Synthesize fallback DDL tables from entities whose table_name has no SQL/DB DDL.
-        let entities_snapshot: Vec<EntityClass> = self.entities_by_fqn.values().cloned().collect();
-        for entity in &entities_snapshot {
+        // Cap synthesized tables and prioritize entities referenced by Mappers or XMLs so large monorepos stay bounded.
+        const MAX_SYNTH_TABLES: usize = 500;
+        let referenced_names: std::collections::HashSet<String> = self
+            .mappers_by_fqn
+            .values()
+            .flatten()
+            .filter_map(|m| {
+                m.entity_type
+                    .as_deref()
+                    .map(|et| crate::text_util::simple_name(et).to_ascii_lowercase())
+            })
+            .chain(
+                self.xml_by_namespace
+                    .values()
+                    .flatten()
+                    .flat_map(|x| {
+                        x.result_maps
+                            .iter()
+                            .map(|r| crate::text_util::simple_name(&r.type_name).to_ascii_lowercase())
+                            .chain(
+                                x.statements
+                                    .iter()
+                                    .filter_map(|s| s.result_type.as_deref())
+                                    .map(|rt| crate::text_util::simple_name(rt).to_ascii_lowercase()),
+                            )
+                    }),
+            )
+            .collect();
+        let mut prioritized_entities: Vec<EntityClass> = Vec::with_capacity(self.entities_by_fqn.len());
+        let mut secondary_entities: Vec<EntityClass> = Vec::new();
+        for e in self.entities_by_fqn.values() {
+            if referenced_names.contains(&e.simple_name.to_ascii_lowercase()) {
+                prioritized_entities.push(e.clone());
+            } else {
+                secondary_entities.push(e.clone());
+            }
+        }
+        prioritized_entities.extend(secondary_entities);
+
+        let mut synth_count = 0usize;
+        for entity in &prioritized_entities {
+            if synth_count >= MAX_SYNTH_TABLES {
+                break;
+            }
             let key = entity.table_name.to_ascii_lowercase();
             if key.is_empty() || self.tables_by_name.contains_key(&key) {
                 continue;
@@ -796,6 +850,7 @@ impl MyBatisProjectModel {
                 });
             }
             if !columns.is_empty() {
+                synth_count += 1;
                 self.tables_by_name.insert(
                     key,
                     DdlTable {
