@@ -16,9 +16,9 @@ pub mod runtime;
 pub mod text_util;
 
 use crate::codegen::{
-    CrudGenConfig, CustomAnnotationRule, JoinTableSpec, build_join_query, diff_ddl_schemas,
-    entity_diff_alter_ddl, entity_to_ddl, export_tables_ddl, export_tables_markdown,
-    generate_batch_crud, generate_crud, generate_mapper_testcase, generate_mbg_config_xml,
+    CrudGenConfig, CustomAnnotationRule, GeneratedArtifact, JoinTableSpec, build_join_query,
+    diff_ddl_schemas, entity_diff_alter_ddl, entity_to_ddl, export_tables_ddl,
+    export_tables_markdown, generate_crud, generate_mapper_testcase, generate_mbg_config_xml,
     generate_mock_inserts, generate_or_merge_shared_test_config, merge_incremental_entity,
     merge_incremental_xml, render_client_ai_skill, render_template, sql_to_mybatis,
 };
@@ -137,6 +137,66 @@ fn default_ai_prompts() -> Vec<CustomTemplate> {
             body: "Target table: `{{tableName}}`.\nSchema:\n{{currentTableInfo}}\nGenerate 10 realistic INSERT rows and a paginated MyBatis XML query with dynamic <if> filters.".into(),
         },
     ]
+}
+
+fn crud_gen_config_from_params(params: &Value) -> CrudGenConfig {
+    let custom_annotations: Vec<CustomAnnotationRule> = params
+        .get("customAnnotations")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    CrudGenConfig {
+        framework: MyBatisFramework::from_str_loose(
+            params["framework"].as_str().unwrap_or("mybatis-plus"),
+        ),
+        dialect: SqlDialect::from_str_loose(params["dialect"].as_str().unwrap_or("mysql")),
+        package_name: params["packageName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("com.example")
+            .to_owned(),
+        author: params["author"].as_str().unwrap_or("OpenIDEA").to_owned(),
+        kotlin: params["kotlin"].as_bool().unwrap_or(false),
+        lombok: params["lombok"].as_bool().unwrap_or(true),
+        generate_entity: params["generateEntity"].as_bool().unwrap_or(true),
+        generate_mapper: params["generateMapper"].as_bool().unwrap_or(true),
+        generate_xml: params["generateXml"].as_bool().unwrap_or(true),
+        generate_service: params["generateService"].as_bool().unwrap_or(true),
+        generate_controller: params["generateController"].as_bool().unwrap_or(false),
+        swagger_annotations: params["swaggerMode"].as_str().is_some_and(|s| !s.is_empty()),
+        swagger_mode: params["swaggerMode"].as_str().unwrap_or("").to_owned(),
+        incremental_merge: params["incrementalMerge"].as_bool().unwrap_or(true),
+        generate_json_column_list: params["generateJsonColumnList"].as_bool().unwrap_or(true),
+        custom_annotations,
+    }
+}
+
+fn read_project_file_any(proj: &Project, rel_path: &str) -> Option<String> {
+    if let Ok(text) = proj.read_file(rel_path) {
+        return Some(text);
+    }
+    let root = proj.root().ok()?;
+    let abs = format!("{}/{}", root.trim_end_matches('/'), rel_path.trim_start_matches('/'));
+    proj.read_file(&abs).ok()
+}
+
+fn apply_incremental_merge(
+    proj: &Project,
+    table: &DdlTable,
+    cfg: &CrudGenConfig,
+    artifacts: &mut [GeneratedArtifact],
+) {
+    if !cfg.incremental_merge {
+        return;
+    }
+    for art in artifacts {
+        if let Some(existing) = read_project_file_any(proj, &art.path) {
+            if art.kind == "xml" {
+                art.content = merge_incremental_xml(&existing, &art.content);
+            } else if art.kind == "entity" && !cfg.kotlin {
+                art.content = merge_incremental_entity(&existing, table);
+            }
+        }
+    }
 }
 
 impl MyBatisPlugin {
@@ -310,7 +370,7 @@ impl MyBatisPlugin {
         let xmls = model.all_xmls();
         let entities = model.all_entities();
         let tables = model.all_tables();
-        let config = model.merged_config.clone();
+        let config = model.merged_config.sanitized();
         let detected_frameworks = model.detected_frameworks.clone();
 
         let mcp_stdio = host::mcp_stdio_command();
@@ -419,49 +479,12 @@ impl MyBatisPlugin {
                         .resolve_table(table_name)
                         .ok_or_else(|| Error::NotFound(format!("Table `{table_name}` not found")))?
                 };
-                let custom_annotations: Vec<CustomAnnotationRule> = params
-                    .get("customAnnotations")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let cfg = CrudGenConfig {
-                    framework: MyBatisFramework::from_str_loose(
-                        params["framework"].as_str().unwrap_or("mybatis-plus"),
-                    ),
-                    dialect: SqlDialect::from_str_loose(
-                        params["dialect"].as_str().unwrap_or("mysql"),
-                    ),
-                    package_name: params["packageName"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("com.example")
-                        .to_owned(),
-                    author: params["author"].as_str().unwrap_or("OpenIDEA").to_owned(),
-                    kotlin: params["kotlin"].as_bool().unwrap_or(false),
-                    lombok: params["lombok"].as_bool().unwrap_or(true),
-                    generate_entity: params["generateEntity"].as_bool().unwrap_or(true),
-                    generate_mapper: params["generateMapper"].as_bool().unwrap_or(true),
-                    generate_xml: params["generateXml"].as_bool().unwrap_or(true),
-                    generate_service: params["generateService"].as_bool().unwrap_or(true),
-                    generate_controller: params["generateController"].as_bool().unwrap_or(false),
-                    swagger_annotations: params["swaggerMode"].as_str().is_some_and(|s| !s.is_empty()),
-                    swagger_mode: params["swaggerMode"].as_str().unwrap_or("").to_owned(),
-                    incremental_merge: params["incrementalMerge"].as_bool().unwrap_or(true),
-                    generate_json_column_list: params["generateJsonColumnList"].as_bool().unwrap_or(true),
-                    custom_annotations,
-                };
+                let cfg = crud_gen_config_from_params(params);
                 let mut artifacts = generate_crud(&table, &cfg);
                 if cfg.incremental_merge
                     && let Some(proj) = self.resolve_project(Some(ctx))
                 {
-                    for art in &mut artifacts {
-                        if let Ok(existing) = proj.read_file(&art.path) {
-                            if art.kind == "xml" {
-                                art.content = merge_incremental_xml(&existing, &art.content);
-                            } else if art.kind == "entity" && !cfg.kotlin {
-                                art.content = merge_incremental_entity(&existing, &table);
-                            }
-                        }
-                    }
+                    apply_incremental_merge(&proj, &table, &cfg, &mut artifacts);
                 }
                 Ok(json!({ "artifacts": artifacts }))
             }
@@ -471,30 +494,7 @@ impl MyBatisPlugin {
                     .as_array()
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                     .unwrap_or_default();
-                let custom_annotations: Vec<CustomAnnotationRule> = params
-                    .get("customAnnotations")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let cfg = CrudGenConfig {
-                    framework: MyBatisFramework::from_str_loose(
-                        params["framework"].as_str().unwrap_or("mybatis-plus"),
-                    ),
-                    dialect: SqlDialect::from_str_loose(
-                        params["dialect"].as_str().unwrap_or("mysql"),
-                    ),
-                    package_name: params["packageName"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("com.example")
-                        .to_owned(),
-                    kotlin: params["kotlin"].as_bool().unwrap_or(false),
-                    swagger_annotations: params["swaggerMode"].as_str().is_some_and(|s| !s.is_empty()),
-                    swagger_mode: params["swaggerMode"].as_str().unwrap_or("").to_owned(),
-                    generate_controller: params["generateController"].as_bool().unwrap_or(false),
-                    incremental_merge: params["incrementalMerge"].as_bool().unwrap_or(true),
-                    custom_annotations,
-                    ..CrudGenConfig::default()
-                };
+                let cfg = crud_gen_config_from_params(params);
                 let all_tbls = self.cache.get_or_init(&root).all_tables();
                 let selected: Vec<DdlTable> = if table_names.is_empty() {
                     all_tbls
@@ -504,7 +504,19 @@ impl MyBatisPlugin {
                         .filter(|t| table_names.iter().any(|n| n.eq_ignore_ascii_case(&t.name)))
                         .collect()
                 };
-                let artifacts = generate_batch_crud(&selected, &cfg);
+                let proj_opt = if cfg.incremental_merge {
+                    self.resolve_project(Some(ctx))
+                } else {
+                    None
+                };
+                let mut artifacts = Vec::new();
+                for tbl in &selected {
+                    let mut table_artifacts = generate_crud(tbl, &cfg);
+                    if let Some(proj) = &proj_opt {
+                        apply_incremental_merge(proj, tbl, &cfg, &mut table_artifacts);
+                    }
+                    artifacts.extend(table_artifacts);
+                }
                 Ok(json!({ "artifacts": artifacts }))
             }
 
@@ -1823,8 +1835,8 @@ register_plugin!(
     injections,
     search,
     mcp,
-    completion_list,
-    providers
+    providers,
+    completion_list
 );
 
 #[cfg(test)]
@@ -2457,7 +2469,7 @@ mod tests {
                 swagger_mode: "openapi3".into(),
                 ..CrudGenConfig::default()
             };
-            let batch_arts = generate_batch_crud(&[tbl.clone()], &cfg);
+            let batch_arts = crate::codegen::generate_batch_crud(&[tbl.clone()], &cfg);
             assert!(batch_arts.iter().any(|a| a.kind == "entity" && a.content.contains("@Schema(description =")));
             assert!(batch_arts.iter().any(|a| a.kind == "xml" && a.content.contains("WHERE tenant_id = #{tenantId} AND order_id = #{orderId}")));
 
@@ -2776,5 +2788,181 @@ mod tests {
         let fmt_text = &fmt_edits[0].text;
         assert!(fmt_text.contains("SELECT id -- select from where inside comment"));
         assert!(fmt_text.contains(", /* select from */ user_name"));
+    }
+
+    #[test]
+    fn single_and_batch_crud_preserve_existing_custom_entity_and_xml_code() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let schema_sql = "CREATE TABLE sys_user (id BIGINT PRIMARY KEY, user_name VARCHAR(64), email VARCHAR(128));";
+        let existing_entity = "package com.example.entity;\n\npublic class SysUser {\n    private Long id;\n    private String userName;\n\n    public boolean customRule() {\n        return true;\n    }\n}\n";
+        let existing_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mapper namespace=\"com.example.mapper.SysUserMapper\">\n    <resultMap id=\"BaseResultMap\" type=\"com.example.entity.SysUser\">\n        <id column=\"id\" property=\"id\"/>\n        <result column=\"user_name\" property=\"userName\"/>\n    </resultMap>\n    <sql id=\"Base_Column_List\">id, user_name</sql>\n    <select id=\"findCustomActive\" resultMap=\"BaseResultMap\">\n        SELECT 1\n    </select>\n</mapper>\n";
+
+        mock.add_file("schema.sql", schema_sql);
+        mock.add_file("src/main/java/com/example/entity/SysUser.java", existing_entity);
+        mock.add_file("src/main/resources/mapper/SysUserMapper.xml", existing_xml);
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        let call_rpc = |p: &mut MyBatisPlugin, id: u64, method: &str, params: Value| -> Value {
+            let msg = json!({ "op": "rpc", "id": id, "method": method, "params": params }).to_string();
+            p.handle("mybatis-pro", ViewEvent::Message(msg), &inv).unwrap();
+            let msgs = mock.view_messages();
+            let (_, raw) = msgs.last().expect("expected rpc-result message");
+            let parsed: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed["id"], id);
+            assert_eq!(parsed["ok"], true, "rpc `{method}` failed: {parsed}");
+            parsed["data"].clone()
+        };
+
+        // 1. Single-table CRUD incremental merge + writeArtifacts
+        let single_res = call_rpc(
+            &mut plugin,
+            1,
+            "generateCrud",
+            json!({
+                "tableName": "sys_user",
+                "packageName": "com.example",
+                "incrementalMerge": true
+            }),
+        );
+        let written_single = call_rpc(
+            &mut plugin,
+            2,
+            "writeArtifacts",
+            json!({ "artifacts": single_res["artifacts"] }),
+        );
+        assert!(!written_single["written"].as_array().unwrap().is_empty());
+
+        let proj = host::projects().unwrap().into_iter().next().unwrap();
+        let single_entity = proj
+            .read_file("src/main/java/com/example/entity/SysUser.java")
+            .unwrap();
+        assert!(single_entity.contains("customRule()"), "single CRUD dropped custom method");
+        assert!(single_entity.contains("private String email;"), "single CRUD missing merged field");
+        let single_xml = proj
+            .read_file("src/main/resources/mapper/SysUserMapper.xml")
+            .unwrap();
+        assert!(single_xml.contains("findCustomActive"), "single XML dropped custom query");
+        assert!(single_xml.contains("email"), "single XML missing merged column");
+
+        // 2. Restore original custom files and test batch CRUD with omitted (default true) incrementalMerge
+        proj.write_file("src/main/java/com/example/entity/SysUser.java", existing_entity)
+            .unwrap();
+        proj.write_file("src/main/resources/mapper/SysUserMapper.xml", existing_xml)
+            .unwrap();
+
+        let batch_res = call_rpc(
+            &mut plugin,
+            3,
+            "generateBatchCrud",
+            json!({
+                "tableNames": ["sys_user"],
+                "packageName": "com.example"
+            }),
+        );
+        call_rpc(
+            &mut plugin,
+            4,
+            "writeArtifacts",
+            json!({ "artifacts": batch_res["artifacts"] }),
+        );
+
+        let batch_entity = proj
+            .read_file("src/main/java/com/example/entity/SysUser.java")
+            .unwrap();
+        assert!(batch_entity.contains("customRule()"), "batch CRUD (default) dropped custom method: {batch_entity}");
+        assert!(batch_entity.contains("private String email;"), "batch CRUD (default) missing merged field");
+        let batch_xml = proj
+            .read_file("src/main/resources/mapper/SysUserMapper.xml")
+            .unwrap();
+        assert!(batch_xml.contains("findCustomActive"), "batch XML dropped custom query: {batch_xml}");
+        assert!(batch_xml.contains("email"), "batch XML missing merged column");
+
+        // 3. Explicit incrementalMerge = false generates fresh artifacts without preserving customRule()
+        let fresh_batch = call_rpc(
+            &mut plugin,
+            5,
+            "generateBatchCrud",
+            json!({
+                "tableNames": ["sys_user"],
+                "packageName": "com.example",
+                "incrementalMerge": false
+            }),
+        );
+        let fresh_entity = fresh_batch["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "entity")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(!fresh_entity.contains("customRule()"));
+    }
+
+    #[test]
+    fn mcp_context_testcase_and_snapshot_do_not_expose_datasource_password() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/src/main/resources/application.properties",
+            "spring.datasource.url=jdbc:mysql://appuser:INLINE_AUTH_SECRET@localhost:3306/app?useUnicode=true&password=URL_INLINE_FAKE_SECRET\nspring.datasource.username=demo\nspring.datasource.password=REGISTRY_FAKE_DB_PASSWORD\nspring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver\n",
+        );
+        mock.add_file(
+            "/project/src/main/java/com/example/mapper/UserMapper.java",
+            "package com.example.mapper;\npublic interface UserMapper {\n    int countAll();\n}\n",
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // 1. MCP get_mybatis_context must never expose datasourcePassword or inline URL passwords
+        let ctx_raw = plugin.call("get_mybatis_context", "{}", &inv).unwrap();
+        assert!(!ctx_raw.contains("REGISTRY_FAKE_DB_PASSWORD"), "leaked password in MCP context: {ctx_raw}");
+        assert!(!ctx_raw.contains("URL_INLINE_FAKE_SECRET"), "leaked query password in MCP context: {ctx_raw}");
+        assert!(!ctx_raw.contains("INLINE_AUTH_SECRET"), "leaked authority password in MCP context: {ctx_raw}");
+        assert!(!ctx_raw.contains("datasourcePassword"), "serialized datasourcePassword field: {ctx_raw}");
+        let ctx_json: Value = serde_json::from_str(&ctx_raw).unwrap();
+        assert_eq!(ctx_json["config"]["datasourceUser"], "demo");
+        assert_eq!(ctx_json["config"]["hasDatasourcePassword"], true);
+        assert!(
+            ctx_json["config"]["datasourceUrl"]
+                .as_str()
+                .unwrap()
+                .contains("password=***"),
+            "expected masked password in URL: {ctx_json}"
+        );
+
+        // 2. MCP generate_mybatis_code (testcase) must not embed real datasource password into sharedConfigXml
+        let tc_raw = plugin
+            .call(
+                "generate_mybatis_code",
+                r#"{"mode":"testcase","mapper":"UserMapper"}"#,
+                &inv,
+            )
+            .unwrap();
+        assert!(!tc_raw.contains("REGISTRY_FAKE_DB_PASSWORD"), "leaked password in MCP testcase: {tc_raw}");
+        assert!(!tc_raw.contains("URL_INLINE_FAKE_SECRET"), "leaked query password in MCP testcase: {tc_raw}");
+        assert!(!tc_raw.contains("INLINE_AUTH_SECRET"), "leaked auth password in MCP testcase: {tc_raw}");
+
+        // 3. View snapshot RPC must also expose only sanitized config
+        let snap_msg = json!({ "op": "rpc", "id": 1, "method": "getSnapshot", "params": {} }).to_string();
+        plugin
+            .handle("mybatis-pro", ViewEvent::Message(snap_msg), &inv)
+            .unwrap();
+        let (_, snap_raw) = mock.view_messages().last().cloned().unwrap();
+        assert!(!snap_raw.contains("REGISTRY_FAKE_DB_PASSWORD"), "leaked password in view snapshot");
+        assert!(!snap_raw.contains("URL_INLINE_FAKE_SECRET"), "leaked query password in view snapshot");
+        assert!(!snap_raw.contains("INLINE_AUTH_SECRET"), "leaked auth password in view snapshot");
+        assert!(!snap_raw.contains("datasourcePassword"), "serialized datasourcePassword in view snapshot");
     }
 }

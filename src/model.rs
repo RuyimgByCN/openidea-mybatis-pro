@@ -388,8 +388,102 @@ pub struct MyBatisConfig {
     pub map_underscore_to_camel_case: Option<bool>,
     pub datasource_url: Option<String>,
     pub datasource_user: Option<String>,
+    #[serde(default, skip_serializing)]
     pub datasource_password: Option<String>,
     pub datasource_driver: Option<String>,
+}
+
+/// Non-secret configuration projection safe to return to UI snapshots and MCP tools.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedMyBatisConfig {
+    pub mapper_locations: Vec<String>,
+    #[serde(default)]
+    pub mapper_scan_packages: Vec<String>,
+    pub type_aliases: BTreeMap<String, String>,
+    pub type_aliases_packages: Vec<String>,
+    pub map_underscore_to_camel_case: Option<bool>,
+    pub datasource_url: Option<String>,
+    pub datasource_user: Option<String>,
+    pub datasource_driver: Option<String>,
+    pub has_datasource_password: bool,
+}
+
+impl MyBatisConfig {
+    pub fn sanitized(&self) -> SanitizedMyBatisConfig {
+        SanitizedMyBatisConfig {
+            mapper_locations: self.mapper_locations.clone(),
+            mapper_scan_packages: self.mapper_scan_packages.clone(),
+            type_aliases: self.type_aliases.clone(),
+            type_aliases_packages: self.type_aliases_packages.clone(),
+            map_underscore_to_camel_case: self.map_underscore_to_camel_case,
+            datasource_url: self.datasource_url.as_deref().map(sanitize_datasource_url),
+            datasource_user: self.datasource_user.clone(),
+            datasource_driver: self.datasource_driver.clone(),
+            has_datasource_password: self
+                .datasource_password
+                .as_deref()
+                .is_some_and(|p| !p.is_empty()),
+        }
+    }
+
+    pub fn without_password(&self) -> Self {
+        Self {
+            mapper_locations: self.mapper_locations.clone(),
+            mapper_scan_packages: self.mapper_scan_packages.clone(),
+            type_aliases: self.type_aliases.clone(),
+            type_aliases_packages: self.type_aliases_packages.clone(),
+            map_underscore_to_camel_case: self.map_underscore_to_camel_case,
+            datasource_url: self.datasource_url.as_deref().map(sanitize_datasource_url),
+            datasource_user: self.datasource_user.clone(),
+            datasource_password: None,
+            datasource_driver: self.datasource_driver.clone(),
+        }
+    }
+}
+
+/// Redacts inline passwords in JDBC/datasource URLs (`//user:pass@` and `password=` / `passwd=` params).
+pub fn sanitize_datasource_url(url: &str) -> String {
+    let mut out = url.to_owned();
+
+    // Redact `//user:secret@host` authority credentials if present.
+    if let Some(auth_start) = out.find("//").map(|i| i + 2) {
+        let auth_end = out[auth_start..]
+            .find(['/', '?', '#'])
+            .map_or(out.len(), |rel| auth_start + rel);
+        if let Some(at_rel) = out[auth_start..auth_end].rfind('@') {
+            let at_pos = auth_start + at_rel;
+            if let Some(colon_rel) = out[auth_start..at_pos].find(':') {
+                let colon_pos = auth_start + colon_rel;
+                out.replace_range((colon_pos + 1)..at_pos, "***");
+            }
+        }
+    }
+
+    // Redact query/semicolon parameters named `password=` or `passwd=` (case-insensitive).
+    let mut scan_from = 0usize;
+    while scan_from < out.len() {
+        let lower = out.to_ascii_lowercase();
+        let next_pw = ["?password=", "&password=", ";password=", "?passwd=", "&passwd=", ";passwd="]
+            .iter()
+            .filter_map(|pat| {
+                lower[scan_from..]
+                    .find(pat)
+                    .map(|rel| (scan_from + rel, pat.len()))
+            })
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pat_pos, pat_len)) = next_pw else {
+            break;
+        };
+        let val_start = pat_pos + pat_len;
+        let val_end = out[val_start..]
+            .find(['&', ';', '#'])
+            .map_or(out.len(), |rel| val_start + rel);
+        out.replace_range(val_start..val_end, "***");
+        scan_from = val_start + 3;
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, Default)]

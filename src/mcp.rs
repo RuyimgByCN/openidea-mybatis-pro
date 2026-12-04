@@ -128,7 +128,7 @@ pub fn handle_mcp_call(
                 "xmlMappers": xmls,
                 "tables": tables,
                 "entities": entities,
-                "config": model.merged_config,
+                "config": model.merged_config.sanitized(),
             })
             .to_string())
         }
@@ -271,7 +271,7 @@ pub fn handle_mcp_call(
                         None,
                         &mapper.fqn,
                         None,
-                        &model.merged_config,
+                        &model.merged_config.without_password(),
                     );
                     Ok(json!({ "testCase": code, "sharedConfigXml": shared_config_xml }).to_string())
                 }

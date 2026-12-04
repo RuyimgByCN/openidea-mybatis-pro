@@ -1,11 +1,11 @@
 id = "ruyimg.mybatis-pro"
 name = "MyBatisCodeHelperPro"
-version = "0.5.0"
+version = "0.5.1"
 description = "Full-featured MyBatis & MyBatis-Plus productivity suite for OpenIDEA: bidirectional Java/Kotlin Mapper ↔ XML navigation, Find Usages & Rename, dynamic method-name-to-SQL completion & generation, XML/OGNL/#{} completion & inspections, incremental CRUD & multi-layer code generator, Java Entity → DDL, SQL → ResultMap/Code, JOIN builder, TestCase & mock data generator, MyBatis SQL Log → executable SQL, console highlighting, optional pure-Java SQL capture agent, MCP tools, and AI Skills/Prompts."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-mybatis-pro"
 license = "Apache-2.0"
-change-notes = "0.5.0 — Complete 100% parity release: indexed #{list[0].prop} / static enum OGNL & parameter validation, caller-site Mapper method completion with duplicate filtering, MyBatis-Plus/Flex QueryWrapper column completion & MB018 inspection, MB019-MB021 SQL error inspections & quick fixes, interactive CodeLens + XML type_definition navigation, atomic .sql FileAction + one-click TestCase & Entity->Mapper+XML+DDL actions, DDL-vs-DDL schema diff, Spring application.yml/.properties MyBatis completions, formatter comment protection, and PostgreSQL IDENTITY/SMALLSERIAL parsing."
+change-notes = "0.5.1 — Apply incremental Entity/XML merge in batch CRUD generation (`generateBatchCrud`) to preserve existing custom code and queries, sanitize datasource credentials/passwords out of MCP context/testcase and view snapshot projections, and add regression tests for both."
 categories = ["frameworks", "tools"]
 icon = "icons/mybatis.svg"
 icon-dark = "icons/mybatis_dark.svg"
