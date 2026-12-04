@@ -1,0 +1,133 @@
+import { useCallback, useEffect, useState } from "react";
+import { applyHostTheme, bridge } from "./bridge";
+import { AiMcpTab } from "./components/AiMcpTab";
+import { CodeGenTab } from "./components/CodeGenTab";
+import { DynamicSqlTab } from "./components/DynamicSqlTab";
+import { MappersTab } from "./components/MappersTab";
+import { SqlLogTab } from "./components/SqlLogTab";
+import { TemplatesTab } from "./components/TemplatesTab";
+import { getStrings, isZhLocale } from "./i18n";
+import { DEMO_SNAPSHOT, type InitPayload, type ProjectSnapshot, type TabId } from "./types";
+
+function parseTabId(raw: unknown): TabId | null {
+  if (
+    raw === "mappers" ||
+    raw === "codegen" ||
+    raw === "sqllog" ||
+    raw === "dynamicsql" ||
+    raw === "aimcp" ||
+    raw === "templates"
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+const EMPTY_SNAPSHOT: ProjectSnapshot = {
+  root: "",
+  detectedFrameworks: [],
+  mappers: [],
+  xmlMappers: [],
+  entities: [],
+  tables: [],
+  issues: [],
+  templates: [],
+  aiPrompts: [],
+  mcpStdioCommand: null,
+  defaultFramework: "auto",
+  defaultDialect: "mysql",
+};
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<ProjectSnapshot>(
+    bridge.isHosted ? EMPTY_SNAPSHOT : DEMO_SNAPSHOT,
+  );
+  const [locale, setLocale] = useState("en");
+  const [activeTab, setActiveTab] = useState<TabId>("mappers");
+  const [toast, setToast] = useState<string | null>(null);
+  const [loading, setLoading] = useState(bridge.isHosted);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  };
+
+  const applyInit = useCallback((init: InitPayload) => {
+    if (init.locale) setLocale(init.locale);
+    if (init.snapshot) setSnapshot(init.snapshot);
+    const pendingTab = parseTabId(init.pending?.tab);
+    if (pendingTab) setActiveTab(pendingTab);
+    setLoading(false);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      const snap = await bridge.rpc<ProjectSnapshot>("refreshIndex");
+      setSnapshot(snap);
+      showToast("Index refreshed");
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    applyHostTheme(window.openidea?.theme ?? null);
+    window.openidea?.onThemeChange?.((theme) => applyHostTheme(theme));
+    const off = bridge.onPush((msg) => {
+      if (msg.op === "init") {
+        applyInit(msg as unknown as InitPayload);
+      }
+    });
+    if (bridge.isHosted) {
+      bridge.requestInit().then(applyInit).catch(() => setLoading(false));
+    }
+    return () => off();
+  }, [applyInit]);
+
+  const strings = getStrings(locale);
+  const zh = isZhLocale(locale);
+
+  return (
+    <div className="mb-shell">
+      <header className="mb-header">
+        <div className="mb-title-group">
+          <span className="mb-badge">M</span>
+          <span className="mb-title">{strings.title}</span>
+          {snapshot.detectedFrameworks.map((fw) => (
+            <span key={fw} className="mb-pill">{fw}</span>
+          ))}
+        </div>
+        <button className="mb-btn" onClick={refresh}>{strings.refresh}</button>
+      </header>
+
+      <nav className="mb-tabs">
+        {(Object.keys(strings.tabs) as TabId[]).map((tab) => (
+          <button
+            key={tab}
+            className={`mb-tab ${activeTab === tab ? "active" : ""}`}
+            onClick={() => setActiveTab(tab)}
+          >
+            {strings.tabs[tab]}
+          </button>
+        ))}
+      </nav>
+
+      <main className="mb-body">
+        {loading ? (
+          <div style={{ color: "var(--mb-fg-muted)" }}>Loading MyBatis index...</div>
+        ) : (
+          <>
+            {activeTab === "mappers" && <MappersTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "codegen" && <CodeGenTab snapshot={snapshot} isZh={zh} onToast={showToast} onRefresh={refresh} />}
+            {activeTab === "sqllog" && <SqlLogTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "dynamicsql" && <DynamicSqlTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "aimcp" && <AiMcpTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "templates" && <TemplatesTab snapshot={snapshot} isZh={zh} onToast={showToast} onRefresh={refresh} />}
+          </>
+        )}
+      </main>
+
+      {toast && <div className="mb-toast">{toast}</div>}
+    </div>
+  );
+}

@@ -1,0 +1,66 @@
+{
+  "type": "object",
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["crud", "method_sql", "java_to_ddl", "sql_to_mybatis", "join_query", "testcase", "mock_data", "schema_diff"],
+      "description": "Code generation mode."
+    },
+    "oldDdl": {
+      "type": "string",
+      "description": "Previous CREATE TABLE DDL text (for schema_diff mode)."
+    },
+    "newDdl": {
+      "type": "string",
+      "description": "Target CREATE TABLE DDL text (for schema_diff mode)."
+    },
+    "ddl": {
+      "type": "string",
+      "description": "CREATE TABLE DDL text (for crud or mock_data when table is not in project)."
+    },
+    "table": {
+      "type": "string",
+      "description": "Existing project table name."
+    },
+    "framework": {
+      "type": "string",
+      "enum": ["mybatis", "mybatis-plus", "mybatis-flex", "tk-mapper"],
+      "description": "Persistence framework style."
+    },
+    "dialect": {
+      "type": "string",
+      "enum": ["mysql", "postgresql", "oracle", "sqlserver", "sqlite", "h2"],
+      "description": "SQL dialect."
+    },
+    "packageName": {
+      "type": "string",
+      "description": "Base Java/Kotlin package name."
+    },
+    "methodName": {
+      "type": "string",
+      "description": "Method name for method_sql or testcase mode."
+    },
+    "withIfTest": {
+      "type": "boolean",
+      "description": "Wrap generated WHERE/SET clauses in <if test> tags (method_sql mode)."
+    },
+    "entityName": {
+      "type": "string",
+      "description": "Entity simple name or FQN (for java_to_ddl or method_sql)."
+    },
+    "sql": {
+      "type": "string",
+      "description": "SQL query/DML text (for sql_to_mybatis mode)."
+    },
+    "mapper": {
+      "type": "string",
+      "description": "Mapper simple name or FQN (for testcase mode)."
+    },
+    "rowCount": {
+      "type": "integer",
+      "description": "Number of mock INSERT rows to generate (mock_data mode, 1-100)."
+    }
+  },
+  "required": ["mode"],
+  "additionalProperties": false
+}

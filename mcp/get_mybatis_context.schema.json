@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "mapper": {
+      "type": "string",
+      "description": "Optional mapper simple name, FQN, or XML path filter."
+    },
+    "table": {
+      "type": "string",
+      "description": "Optional table name filter for DDL/Entity schema details."
+    },
+    "includeStatements": {
+      "type": "boolean",
+      "description": "Include statement summaries and parameter lists (default true)."
+    }
+  },
+  "additionalProperties": false
+}

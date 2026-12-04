@@ -1,0 +1,108 @@
+{
+  "MyBatis Select Statement": {
+    "prefix": ["mbsel", "select"],
+    "body": [
+      "<select id=\"${1:selectById}\" resultMap=\"${2:BaseResultMap}\">",
+      "    SELECT <include refid=\"${3:Base_Column_List}\"/>",
+      "    FROM ${4:table_name}",
+      "    WHERE ${5:id} = #{${6:id}}",
+      "</select>$0"
+    ],
+    "description": "MyBatis XML <select> statement"
+  },
+  "MyBatis Insert Statement": {
+    "prefix": ["mbins", "insert"],
+    "body": [
+      "<insert id=\"${1:insertSelective}\" parameterType=\"${2:com.example.entity.Entity}\" useGeneratedKeys=\"true\" keyProperty=\"${3:id}\">",
+      "    INSERT INTO ${4:table_name}",
+      "    <trim prefix=\"(\" suffix=\")\" suffixOverrides=\",\">",
+      "        <if test=\"${5:name} != null\">${6:name},</if>",
+      "    </trim>",
+      "    <trim prefix=\"VALUES (\" suffix=\")\" suffixOverrides=\",\">",
+      "        <if test=\"${5:name} != null\">#{${5:name}},</if>",
+      "    </trim>",
+      "</insert>$0"
+    ],
+    "description": "MyBatis XML dynamic <insert> statement"
+  },
+  "MyBatis Update Statement": {
+    "prefix": ["mbupd", "update"],
+    "body": [
+      "<update id=\"${1:updateById}\">",
+      "    UPDATE ${2:table_name}",
+      "    <set>",
+      "        <if test=\"${3:name} != null\">${4:name} = #{${3:name}},</if>",
+      "    </set>",
+      "    WHERE ${5:id} = #{${6:id}}",
+      "</update>$0"
+    ],
+    "description": "MyBatis XML dynamic <update> statement"
+  },
+  "MyBatis Delete Statement": {
+    "prefix": ["mbdel", "delete"],
+    "body": [
+      "<delete id=\"${1:deleteById}\">",
+      "    DELETE FROM ${2:table_name} WHERE ${3:id} = #{${4:id}}",
+      "</delete>$0"
+    ],
+    "description": "MyBatis XML <delete> statement"
+  },
+  "MyBatis If Tag": {
+    "prefix": ["mbif", "if"],
+    "body": [
+      "<if test=\"${1:param} != null and ${1:param} != ''\">",
+      "    AND ${2:column} = #{${1:param}}",
+      "</if>$0"
+    ],
+    "description": "MyBatis XML <if test=\"...\"> tag"
+  },
+  "MyBatis Foreach Tag": {
+    "prefix": ["mbfor", "foreach"],
+    "body": [
+      "<foreach collection=\"${1:ids}\" item=\"${2:item}\" open=\"(\" separator=\",\" close=\")\">",
+      "    #{${2:item}}",
+      "</foreach>$0"
+    ],
+    "description": "MyBatis XML <foreach> IN clause"
+  },
+  "MyBatis Choose Tag": {
+    "prefix": ["mbchoose", "choose"],
+    "body": [
+      "<choose>",
+      "    <when test=\"${1:condition}\">",
+      "        $0",
+      "    </when>",
+      "    <otherwise>",
+      "        ",
+      "    </otherwise>",
+      "</choose>"
+    ],
+    "description": "MyBatis XML <choose>/<when>/<otherwise> block"
+  },
+  "MyBatis ResultMap": {
+    "prefix": ["mbrmap", "resultMap"],
+    "body": [
+      "<resultMap id=\"${1:BaseResultMap}\" type=\"${2:com.example.entity.Entity}\">",
+      "    <id column=\"${3:id}\" property=\"${4:id}\"/>",
+      "    <result column=\"${5:name}\" property=\"${6:name}\"/>$0",
+      "</resultMap>"
+    ],
+    "description": "MyBatis XML <resultMap>"
+  },
+  "MyBatis SQL Fragment": {
+    "prefix": ["mbsql", "sql"],
+    "body": [
+      "<sql id=\"${1:Base_Column_List}\">",
+      "    ${2:id, name, created_at}",
+      "</sql>$0"
+    ],
+    "description": "MyBatis reusable <sql> fragment"
+  },
+  "MyBatis CDATA Block": {
+    "prefix": ["mbcdata", "cdata"],
+    "body": [
+      "<![CDATA[ ${1:<=} ]]>$0"
+    ],
+    "description": "XML CDATA section for comparison operators"
+  }
+}

@@ -1,0 +1,456 @@
+id = "ruyimg.mybatis-pro"
+name = "MyBatisCodeHelperPro"
+version = "0.5.0"
+description = "Full-featured MyBatis & MyBatis-Plus productivity suite for OpenIDEA: bidirectional Java/Kotlin Mapper ↔ XML navigation, Find Usages & Rename, dynamic method-name-to-SQL completion & generation, XML/OGNL/#{} completion & inspections, incremental CRUD & multi-layer code generator, Java Entity → DDL, SQL → ResultMap/Code, JOIN builder, TestCase & mock data generator, MyBatis SQL Log → executable SQL, console highlighting, optional pure-Java SQL capture agent, MCP tools, and AI Skills/Prompts."
+authors = ["ruyimg"]
+homepage = "https://github.com/RuyimgByCN/openidea-mybatis-pro"
+license = "Apache-2.0"
+change-notes = "0.5.0 — Complete 100% parity release: indexed #{list[0].prop} / static enum OGNL & parameter validation, caller-site Mapper method completion with duplicate filtering, MyBatis-Plus/Flex QueryWrapper column completion & MB018 inspection, MB019-MB021 SQL error inspections & quick fixes, interactive CodeLens + XML type_definition navigation, atomic .sql FileAction + one-click TestCase & Entity->Mapper+XML+DDL actions, DDL-vs-DDL schema diff, Spring application.yml/.properties MyBatis completions, formatter comment protection, and PostgreSQL IDENTITY/SMALLSERIAL parsing."
+categories = ["frameworks", "tools"]
+icon = "icons/mybatis.svg"
+icon-dark = "icons/mybatis_dark.svg"
+engines.openidea = "^1.20"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-view:mybatis-pro",
+  "on-command:*",
+  "on-language:java",
+  "on-language:kotlin",
+  "on-language:xml",
+  "on-language:yaml",
+  "on-language:properties",
+  "on-event:settings-changed",
+  "on-startup-finished",
+]
+
+[capabilities]
+required = [
+  "project.read",
+  "editor.read",
+  "editor.write",
+  "storage",
+  "events",
+  "clipboard",
+]
+optional = [
+  "project.write",
+  "clipboard.read",
+  "build.read",
+  "database.sources",
+  "net:127.0.0.1",
+  "net:localhost",
+]
+
+[capabilities.reasons]
+"project.read" = "Indexes Mapper interfaces, XML mappers, entities, and SQL DDL files across your project."
+"editor.read" = "Provides MyBatis completion, hover docs, inlay hints, inspections, and SQL language injections."
+"editor.write" = "Applies quick fixes, method-name SQL generation, @Param annotations, and XML migrations in the editor."
+"storage" = "Persists pasted DDL schemas, custom codegen templates, and AI prompt templates across sessions."
+"events" = "Keeps the MyBatis index and diagnostics synchronized when files are edited, saved, or settings change."
+"clipboard" = "Copies generated executable SQL, DDL, test cases, and rendered AI prompts to your clipboard."
+"project.write" = "Writes generated Entity, Mapper, XML, Service, Controller, and TestCase files into your project."
+"clipboard.read" = "Reads copied MyBatis console logs on demand when converting logs to executable SQL."
+"build.read" = "Detects MyBatis, MyBatis-Plus, MyBatis-Flex, TkMapper, and JDBC driver dependencies in Maven/Gradle."
+"database.sources" = "Syncs detected Spring/MyBatis datasource settings into OpenIDEA's Database tool window."
+"net:127.0.0.1" = "Polls the optional local Java SQL capture agent on loopback 127.0.0.1."
+"net:localhost" = "Polls the optional local Java SQL capture agent on localhost."
+
+# Optional high-risk `java.agent` capability is derived automatically from this declaration.
+[[contributes.javaAgents]]
+path = "agent/openidea-mybatis-agent.jar"
+args = "ports=47491-47498"
+
+[[contributes.views]]
+id = "mybatis-pro"
+title = "MyBatisCodeHelperPro"
+icon = "icons/mybatis.svg"
+location = "left"
+secondary = true
+web = "web/index.html"
+header = "none"
+
+[[contributes.searchCategories]]
+id = "mybatis-statements"
+title = "MyBatis Statements"
+
+[[contributes.statusBar]]
+id = "mybatis-status"
+text = "MyBatis"
+tooltip = "MyBatisCodeHelperPro — Mappers, CodeGen & SQL Log"
+command = "open"
+align = "right"
+priority = 94
+
+[contributes.settings]
+title = "MyBatisCodeHelperPro"
+schema = "settings.schema.json"
+
+[[contributes.documentIndexers]]
+extensions = ["java", "kt", "xml", "sql", "yml", "yaml", "properties"]
+
+[[contributes.providers]]
+kinds = [
+  "completion",
+  "definition",
+  "line-markers",
+  "code-actions",
+  "hover",
+  "inlay-hints",
+  "diagnostics",
+  "implementation",
+  "gutter-actions",
+  "code-lenses",
+  "injections",
+  "document-links",
+]
+languages = ["java", "kotlin"]
+
+[[contributes.providers]]
+kinds = [
+  "completion",
+  "definition",
+  "line-markers",
+  "code-actions",
+  "hover",
+  "inlay-hints",
+  "diagnostics",
+  "implementation",
+  "type-definition",
+  "gutter-actions",
+  "code-lenses",
+  "injections",
+  "document-links",
+  "formatting",
+  "document-symbols",
+  "folding",
+  "document-highlights",
+]
+languages = ["xml"]
+
+[[contributes.providers]]
+kinds = ["completion"]
+languages = ["yaml", "properties"]
+
+[[contributes.markerIcons]]
+id = "to-xml"
+icon = "icons/marker_to_xml.svg"
+iconDark = "icons/marker_to_xml_dark.svg"
+markers = ["mb-xml#"]
+tooltip = "Navigate to MyBatis XML statement"
+
+[[contributes.markerIcons]]
+id = "to-java"
+icon = "icons/marker_to_java.svg"
+iconDark = "icons/marker_to_java_dark.svg"
+markers = ["mb-java#"]
+tooltip = "Navigate to MyBatis Mapper method"
+
+[[contributes.markerIcons]]
+id = "sql-ref"
+icon = "icons/marker_sql.svg"
+iconDark = "icons/marker_sql_dark.svg"
+markers = ["mb-sql#"]
+tooltip = "Navigate to MyBatis <sql> fragment"
+
+[[contributes.markerIcons]]
+id = "resultmap"
+icon = "icons/marker_resultmap.svg"
+iconDark = "icons/marker_resultmap_dark.svg"
+markers = ["mb-rmap#"]
+tooltip = "Navigate to MyBatis <resultMap>"
+
+# --- MCP Tools ---
+
+[[contributes.mcpTools]]
+name = "get_mybatis_context"
+description = "Inspect project MyBatis Mappers, XML statements, Entities, DDL tables, and configuration context."
+inputSchema = "mcp/get_mybatis_context.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "validate_mybatis_mapper"
+description = "Run static MyBatisCodeHelperPro inspections on one mapper/XML or the entire project."
+inputSchema = "mcp/validate_mybatis_mapper.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "run_mybatis_sql"
+description = "Evaluate dynamic MyBatis XML SQL (<if>, <where>, <set>, <foreach>, <include>, <bind>, OGNL) with sample JSON parameters."
+inputSchema = "mcp/run_mybatis_sql.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "generate_mybatis_code"
+description = "Generate MyBatis/MyBatis-Plus CRUD code, method-name SQL, Java->DDL, SQL->ResultMap/Code, TestCase, or Mock INSERTs."
+inputSchema = "mcp/generate_mybatis_code.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "convert_mybatis_log"
+description = "Parse MyBatis Preparing/Parameters console logs and restore executable formatted SQL."
+inputSchema = "mcp/convert_mybatis_log.schema.json"
+readOnly = true
+destructive = false
+
+# --- Agent Skills ---
+
+[[contributes.skills]]
+path = "skills/mybatis-pro/SKILL.md"
+
+# --- Commands ---
+
+[[contributes.commands]]
+id = "open"
+title = "MyBatis: Open Panel"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "open-mappers"
+title = "MyBatis: Open Mappers & Inspections"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "open-codegen"
+title = "MyBatis: Open Code Generator"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "open-sql-log"
+title = "MyBatis: Open SQL Log Converter"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "open-dynamic-sql"
+title = "MyBatis: Open Dynamic SQL Evaluator"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "open-ai-mcp"
+title = "MyBatis: Open AI & MCP Tools"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "refresh-index"
+title = "MyBatis: Refresh Project Index"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "generate-sql-from-method"
+title = "MyBatis: Generate XML/SQL from Method Name"
+category = "MyBatisCodeHelperPro › Generate"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.commands]]
+id = "generate-crud"
+title = "MyBatis: Generate CRUD from DDL / Table"
+category = "MyBatisCodeHelperPro › Generate"
+
+[[contributes.commands]]
+id = "generate-ddl-from-entity"
+title = "MyBatis: Generate CREATE TABLE DDL from Java/Kotlin Entity"
+category = "MyBatisCodeHelperPro › Generate"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.commands]]
+id = "sql-to-mybatis"
+title = "MyBatis: Convert SQL to ResultMap / Entity / Mapper"
+category = "MyBatisCodeHelperPro › Generate"
+
+[[contributes.commands]]
+id = "generate-testcase"
+title = "MyBatis: Generate Mapper Unit TestCase"
+category = "MyBatisCodeHelperPro › Generate"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.commands]]
+id = "convert-clipboard-log"
+title = "MyBatis: Convert Clipboard SQL Log to Executable SQL"
+category = "MyBatisCodeHelperPro › SQL Log"
+
+[[contributes.commands]]
+id = "evaluate-statement-at-caret"
+title = "MyBatis: Evaluate Dynamic SQL at Caret"
+category = "MyBatisCodeHelperPro › Dynamic SQL"
+when = "editorLang == xml"
+
+[[contributes.commands]]
+id = "migrate-annotation-xml"
+title = "MyBatis: Convert @Select/@Insert/@Update/@Delete ↔ XML"
+category = "MyBatisCodeHelperPro › Refactor"
+when = "editorLang == java || editorLang == kotlin || editorLang == xml"
+
+[[contributes.commands]]
+id = "add-param-annotations"
+title = "MyBatis: Add @Param Annotations to Method Parameters"
+category = "MyBatisCodeHelperPro › Refactor"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.commands]]
+id = "sync-datasource"
+title = "MyBatis: Sync Datasource to Database Tool Window"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "toggle-console-highlight"
+title = "MyBatis: Toggle SQL Log Console Highlighting"
+category = "MyBatisCodeHelperPro › SQL Log"
+
+[[contributes.commands]]
+id = "format-mapper-xml"
+title = "MyBatis: Format Mapper XML"
+category = "MyBatisCodeHelperPro › Refactor"
+when = "editorLang == xml"
+
+[[contributes.commands]]
+id = "export-ai-skill"
+title = "MyBatis: Export AI Skill for Agents"
+category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "jump-to-counterpart"
+title = "MyBatis: Jump Between Mapper and XML"
+category = "MyBatisCodeHelperPro"
+
+# --- Menus ---
+
+[[contributes.menus]]
+menu = "tools"
+command = "open"
+
+[[contributes.menus]]
+menu = "tools"
+command = "generate-crud"
+
+[[contributes.menus]]
+menu = "tools"
+command = "convert-clipboard-log"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sql-to-mybatis"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sync-datasource"
+
+[[contributes.menus]]
+menu = "tools"
+command = "refresh-index"
+
+[[contributes.menus]]
+menu = "tools"
+command = "export-ai-skill"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-sql-from-method"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-testcase"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "add-param-annotations"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-ddl-from-entity"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "migrate-annotation-xml"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin || editorLang == xml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "evaluate-statement-at-caret"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == xml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "format-mapper-xml"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == xml"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "sql-to-mybatis"
+submenu = "MyBatisCodeHelperPro"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "convert-clipboard-log"
+submenu = "MyBatisCodeHelperPro"
+
+# --- Keymaps ---
+
+[[contributes.keymaps]]
+command = "open"
+key = "Alt+Shift+M"
+mac = "Meta+Shift+M"
+
+[[contributes.keymaps]]
+command = "convert-clipboard-log"
+key = "Alt+Shift+L"
+mac = "Meta+Shift+L"
+
+# --- Snippets ---
+
+[[contributes.snippets]]
+language = "xml"
+path = "snippets/xml.json"
+
+[[contributes.snippets]]
+language = "java"
+path = "snippets/java.json"
+
+[[contributes.snippets]]
+language = "kotlin"
+path = "snippets/kotlin.json"
+
+# --- File Templates ---
+
+[[contributes.fileTemplates]]
+id = "mybatis-mapper-java"
+name = "MyBatis Mapper Interface (Java)"
+extension = "java"
+path = "templates/MyBatisMapper.java.txt"
+
+[[contributes.fileTemplates]]
+id = "mybatis-mapper-kt"
+name = "MyBatis Mapper Interface (Kotlin)"
+extension = "kt"
+path = "templates/MyBatisMapper.kt.txt"
+
+[[contributes.fileTemplates]]
+id = "mybatis-mapper-xml"
+name = "MyBatis Mapper XML"
+extension = "xml"
+path = "templates/MyBatisMapper.xml.txt"
+
+[[contributes.fileTemplates]]
+id = "mybatisplus-entity-java"
+name = "MyBatis-Plus Entity (Java)"
+extension = "java"
+path = "templates/MyBatisPlusEntity.java.txt"
+
+[[contributes.fileTemplates]]
+id = "mybatis-config-xml"
+name = "MyBatis Configuration XML"
+fileName = "mybatis-config.xml"
+path = "templates/MyBatisConfig.xml.txt"

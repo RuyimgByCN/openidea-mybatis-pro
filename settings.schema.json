@@ -1,0 +1,85 @@
+{
+  "properties": {
+    "language": {
+      "type": "string",
+      "title": "Display language",
+      "description": "UI language for MyBatisCodeHelperPro panel. Use auto to follow OpenIDEA's UI language.",
+      "enum": ["auto", "en", "zh-CN"],
+      "default": "auto",
+      "group": "General"
+    },
+    "defaultFramework": {
+      "type": "string",
+      "title": "Default MyBatis framework",
+      "description": "Default persistence framework style used when generating CRUD code and method SQL.",
+      "enum": ["auto", "mybatis", "mybatis-plus", "mybatis-flex", "tk-mapper"],
+      "default": "auto",
+      "group": "Code Generation"
+    },
+    "defaultDialect": {
+      "type": "string",
+      "title": "Default SQL dialect",
+      "description": "SQL dialect used for DDL generation, SQL formatting, and log-to-SQL quoting.",
+      "enum": ["mysql", "postgresql", "oracle", "sqlserver", "sqlite", "h2"],
+      "default": "mysql",
+      "group": "Code Generation"
+    },
+    "mapUnderscoreToCamelCase": {
+      "type": "boolean",
+      "title": "Map underscore to camelCase",
+      "description": "Assume MyBatis mapUnderscoreToCamelCase is enabled when resolving entity columns without explicit @TableField/resultMap.",
+      "default": true,
+      "group": "Editor Assistance"
+    },
+    "diagnosticsEnabled": {
+      "type": "boolean",
+      "title": "Enable MyBatis static inspections",
+      "description": "Report live Mapper↔XML mismatch, parameter errors, OGNL traps, ${} SQL injection risks, and resultMap checks while editing.",
+      "default": true,
+      "group": "Inspections"
+    },
+    "warnDollarInjection": {
+      "type": "boolean",
+      "title": "Warn on ${...} SQL interpolation",
+      "description": "Highlight ${...} parameters in MyBatis XML/annotations as potential SQL injection risks with a quick fix to #{...}.",
+      "default": true,
+      "group": "Inspections"
+    },
+    "inlayHintsEnabled": {
+      "type": "boolean",
+      "title": "Enable MyBatis inlay hints",
+      "description": "Show inline XML statement tags on Mapper methods and parameter types in MyBatis XML.",
+      "default": true,
+      "group": "Editor Assistance"
+    },
+    "xmlFormatMode": {
+      "type": "string",
+      "title": "Mapper XML formatting mode",
+      "description": "Controls MyBatis Mapper XML formatting: full (indentation + uppercase SQL keywords), indent-only (preserve SQL casing), or none (disable XML formatting).",
+      "enum": ["full", "indent-only", "none"],
+      "default": "full",
+      "group": "Editor Assistance"
+    },
+    "consoleHighlighting": {
+      "type": "boolean",
+      "title": "Highlight MyBatis SQL logs in Run console",
+      "description": "Highlight Preparing, Parameters, Columns, Row, and Total lines in Run & Debug consoles.",
+      "default": true,
+      "group": "SQL Log & Runtime"
+    },
+    "agentPortRange": {
+      "type": "string",
+      "title": "Runtime SQL capture agent port range",
+      "description": "Loopback TCP port range scanned for the optional OpenIDEA MyBatis SQL capture agent.",
+      "default": "47491-47498",
+      "group": "SQL Log & Runtime"
+    },
+    "ignoredLogTables": {
+      "type": "string",
+      "title": "Ignored SQL log tables",
+      "description": "Comma-separated table names (e.g. sys_audit_log,heartbeat) excluded when converting MyBatis SQL logs.",
+      "default": "",
+      "group": "SQL Log & Runtime"
+    }
+  }
+}

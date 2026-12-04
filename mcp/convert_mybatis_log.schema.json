@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "log": {
+      "type": "string",
+      "description": "Raw MyBatis console log containing Preparing: and Parameters: lines."
+    },
+    "dialect": {
+      "type": "string",
+      "enum": ["mysql", "postgresql", "oracle", "sqlserver", "sqlite", "h2"],
+      "description": "SQL dialect used for formatting and literal quoting."
+    }
+  },
+  "required": ["log"],
+  "additionalProperties": false
+}

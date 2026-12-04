@@ -1,0 +1,1522 @@
+use crate::model::XmlMapper;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OgnlValidation {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub referenced_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicSqlResult {
+    pub parameterized_sql: String,
+    pub executable_sql: String,
+    pub bound_values: Vec<String>,
+    pub lint_warnings: Vec<String>,
+    pub active_branches: Vec<String>,
+}
+
+/// Validates an OGNL expression used inside `<if test="...">`, `<when test="...">`, or `<bind value="...">`.
+pub fn validate_ognl_expression(expr: &str) -> OgnlValidation {
+    let trimmed = expr.trim();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    if trimmed.is_empty() {
+        errors.push("OGNL expression cannot be empty".into());
+        return OgnlValidation {
+            valid: false,
+            errors,
+            warnings,
+            referenced_vars: Vec::new(),
+        };
+    }
+
+    // Check balanced quotes and parentheses
+    let mut paren = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && (in_single || in_double) {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if c == '(' {
+                paren += 1;
+            } else if c == ')' {
+                paren -= 1;
+                if paren < 0 {
+                    errors.push("Unmatched closing parenthesis ')' in OGNL expression".into());
+                    break;
+                }
+            } else if c == '@' {
+                // Verify static OGNL ref syntax: @com.pkg.Cls@member
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '.' || chars[j] == '$') {
+                    j += 1;
+                }
+                if j > i + 1 && j < chars.len() && chars[j] == '@' {
+                    let m_start = j + 1;
+                    let mut m_end = m_start;
+                    while m_end < chars.len() && (chars[m_end].is_ascii_alphanumeric() || chars[m_end] == '_' || chars[m_end] == '$') {
+                        m_end += 1;
+                    }
+                    if m_end > m_start {
+                        i = m_end;
+                        continue;
+                    }
+                }
+                errors.push("Malformed OGNL static reference: expected `@package.Class@member`".into());
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        errors.push("Unclosed string/character literal in OGNL expression".into());
+    }
+    if paren > 0 {
+        errors.push("Unclosed opening parenthesis '(' in OGNL expression".into());
+    }
+
+    // Detect single-char OGNL trap: `x == '1'` or `x != 'Y'` (parsed as char instead of String!)
+    if contains_single_char_comparison(trimmed) {
+        warnings.push(
+            "MyBatis OGNL single-char pitfall: `'1'` is parsed as java.lang.Character, not String. Use `'1'.toString()` or `\"1\"`.".into(),
+        );
+    }
+
+    let referenced_vars = extract_ognl_root_vars(trimmed);
+
+    OgnlValidation {
+        valid: errors.is_empty(),
+        errors,
+        warnings,
+        referenced_vars,
+    }
+}
+
+pub fn contains_single_char_comparison(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\'' && bytes[i + 1] != b'\'' && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+            let before = expr[..i].trim_end();
+            let after = expr[i + 3..].trim_start();
+            if before.ends_with("==")
+                || before.ends_with("!=")
+                || after.starts_with("==")
+                || after.starts_with("!=")
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn extract_ognl_root_vars(expr: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && (in_single || in_double) {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'@' {
+            // Skip `@com.pkg.Class@member` static reference so its segments aren't treated as root vars.
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || bytes[j] == b'.'
+                    || bytes[j] == b'$')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'@' {
+                j += 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
+                {
+                    j += 1;
+                }
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        if !in_single && !in_double && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            let followed_by_paren = expr[i..].trim_start().starts_with('(');
+            if !preceded_by_dot
+                && !followed_by_paren
+                && !matches!(
+                    ident,
+                    "null" | "true" | "false" | "and" | "or" | "not" | "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "in" | "new" | "instanceof"
+                )
+            {
+                if !vars.iter().any(|v| v == ident) {
+                    vars.push(ident.to_owned());
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    vars
+}
+
+/// Evaluates an OGNL expression against a JSON parameter context.
+pub fn eval_ognl(expr: &str, ctx: &Value) -> Value {
+    let normalized = decode_xml_entities(expr.trim());
+    let tokens = tokenize_ognl(&normalized);
+    let mut parser = OgnlParser {
+        tokens: &tokens,
+        pos: 0,
+        ctx,
+    };
+    parser.parse_or()
+}
+
+pub fn eval_ognl_bool(expr: &str, ctx: &Value) -> bool {
+    to_bool(&eval_ognl(expr, ctx))
+}
+
+/// Evaluates MyBatis dynamic XML SQL tags (`<include>`, `<if>`, `<choose>/<when>/<otherwise>`, `<where>`, `<set>`, `<trim>`, `<foreach>`, `<bind>`).
+pub fn evaluate_dynamic_sql(
+    xml_body: &str,
+    params: &Value,
+    xml_mapper: Option<&XmlMapper>,
+    all_xmls: &[XmlMapper],
+) -> DynamicSqlResult {
+    let mut ctx = match params {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let mut active_branches = Vec::new();
+    let expanded = expand_includes(xml_body, xml_mapper, all_xmls, 0);
+    let rendered_template = eval_xml_nodes(&expanded, &mut ctx, &mut active_branches);
+    let normalized = collapse_whitespace(&rendered_template);
+    let collapsed = normalized.replace('\n', " ");
+
+    let mut bound_values = Vec::new();
+    let ctx_val = Value::Object(ctx);
+    let (parameterized_sql, executable_sql) = bind_mybatis_placeholders(&collapsed, &ctx_val, &mut bound_values);
+    let lint_warnings = lint_rendered_sql(&parameterized_sql);
+
+    DynamicSqlResult {
+        parameterized_sql,
+        executable_sql,
+        bound_values,
+        lint_warnings,
+        active_branches,
+    }
+}
+
+fn expand_includes(
+    body: &str,
+    current_xml: Option<&XmlMapper>,
+    all_xmls: &[XmlMapper],
+    depth: usize,
+) -> String {
+    if depth > 6 {
+        return body.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if body[pos..].starts_with("<include")
+            && let Some(end_gt) = body[pos..].find('>')
+        {
+            let tag_end = pos + end_gt + 1;
+            let self_closing = body[pos..tag_end].trim_end().ends_with("/>");
+            let close_end = if self_closing {
+                tag_end
+            } else if let Some(c) = body[tag_end..].find("</include>") {
+                tag_end + c + "</include>".len()
+            } else {
+                tag_end
+            };
+            let attrs = &body[pos..tag_end];
+            if let Some(refid) = extract_attr_simple(attrs, "refid") {
+                let frag = resolve_sql_fragment(&refid, current_xml, all_xmls);
+                if let Some(frag_body) = frag {
+                    let expanded_frag = expand_includes(&frag_body, current_xml, all_xmls, depth + 1);
+                    out.push_str(&expanded_frag);
+                    pos = close_end;
+                    continue;
+                }
+            }
+        }
+        let ch = body[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
+fn resolve_sql_fragment(
+    refid: &str,
+    current_xml: Option<&XmlMapper>,
+    all_xmls: &[XmlMapper],
+) -> Option<String> {
+    if let Some((ns, id)) = refid.rsplit_once('.') {
+        for xml in all_xmls {
+            if xml.namespace == ns
+                && let Some(f) = xml.sql_fragments.iter().find(|f| f.id == id)
+            {
+                return Some(f.body.clone());
+            }
+        }
+    }
+    if let Some(cur) = current_xml
+        && let Some(f) = cur.sql_fragments.iter().find(|f| f.id == refid)
+    {
+        return Some(f.body.clone());
+    }
+    None
+}
+
+fn eval_xml_nodes(
+    body: &str,
+    ctx: &mut serde_json::Map<String, Value>,
+    branches: &mut Vec<String>,
+) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if body[pos..].starts_with("<!--") {
+            if let Some(end) = body[pos + 4..].find("-->") {
+                pos += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if body[pos..].starts_with("<![CDATA[") {
+            if let Some(end) = body[pos + 9..].find("]]>") {
+                out.push_str(&body[pos + 9..pos + 9 + end]);
+                pos += 9 + end + 3;
+                continue;
+            }
+        }
+        if body.as_bytes()[pos] == b'<' && !body[pos..].starts_with("</") {
+            if let Some((tag, attrs_str, inner_opt, next_pos)) = read_xml_element(body, pos) {
+                match tag.as_str() {
+                    "if" => {
+                        if let Some(test) = extract_attr_simple(&attrs_str, "test") {
+                            let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
+                            branches.push(format!("<if test=\"{test}\"> => {ok}"));
+                            if ok && let Some(inner) = inner_opt {
+                                out.push_str(&eval_xml_nodes(&inner, ctx, branches));
+                            }
+                        }
+                    }
+                    "choose" => {
+                        if let Some(inner) = inner_opt {
+                            out.push_str(&eval_choose(&inner, ctx, branches));
+                        }
+                    }
+                    "where" => {
+                        if let Some(inner) = inner_opt {
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let trimmed = apply_trim(&evaluated, "WHERE ", "", &["AND ", "OR ", "and ", "or "], &[]);
+                            out.push_str(&trimmed);
+                        }
+                    }
+                    "set" => {
+                        if let Some(inner) = inner_opt {
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let trimmed = apply_trim(&evaluated, "SET ", "", &[], &[","]);
+                            out.push_str(&trimmed);
+                        }
+                    }
+                    "trim" => {
+                        if let Some(inner) = inner_opt {
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let prefix = extract_attr_simple(&attrs_str, "prefix").unwrap_or_default();
+                            let suffix = extract_attr_simple(&attrs_str, "suffix").unwrap_or_default();
+                            let po = extract_attr_simple(&attrs_str, "prefixOverrides").unwrap_or_default();
+                            let so = extract_attr_simple(&attrs_str, "suffixOverrides").unwrap_or_default();
+                            let po_list: Vec<&str> = po.split('|').filter(|s| !s.is_empty()).collect();
+                            let so_list: Vec<&str> = so.split('|').filter(|s| !s.is_empty()).collect();
+                            out.push_str(&apply_trim(&evaluated, &prefix, &suffix, &po_list, &so_list));
+                        }
+                    }
+                    "bind" => {
+                        if let (Some(name), Some(val_expr)) = (
+                            extract_attr_simple(&attrs_str, "name"),
+                            extract_attr_simple(&attrs_str, "value"),
+                        ) {
+                            let val = eval_ognl(&val_expr, &Value::Object(ctx.clone()));
+                            ctx.insert(name, val);
+                        }
+                    }
+                    "foreach" => {
+                        if let Some(inner) = inner_opt {
+                            out.push_str(&eval_foreach(&attrs_str, &inner, ctx, branches));
+                        }
+                    }
+                    _ => {
+                        if let Some(inner) = inner_opt {
+                            out.push_str(&eval_xml_nodes(&inner, ctx, branches));
+                        }
+                    }
+                }
+                pos = next_pos;
+                continue;
+            }
+        }
+        let ch = body[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
+fn eval_choose(
+    inner: &str,
+    ctx: &mut serde_json::Map<String, Value>,
+    branches: &mut Vec<String>,
+) -> String {
+    let mut pos = 0usize;
+    while pos < inner.len() {
+        if inner.as_bytes()[pos] == b'<' && !inner[pos..].starts_with("</") {
+            if let Some((tag, attrs, body_opt, next)) = read_xml_element(inner, pos) {
+                if tag == "when"
+                    && let Some(test) = extract_attr_simple(&attrs, "test")
+                {
+                    let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
+                    branches.push(format!("<when test=\"{test}\"> => {ok}"));
+                    if ok && let Some(b) = body_opt {
+                        return eval_xml_nodes(&b, ctx, branches);
+                    }
+                } else if tag == "otherwise"
+                    && let Some(b) = body_opt
+                {
+                    branches.push("<otherwise> => true".into());
+                    return eval_xml_nodes(&b, ctx, branches);
+                }
+                pos = next;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    String::new()
+}
+
+fn eval_foreach(
+    attrs: &str,
+    inner: &str,
+    ctx: &mut serde_json::Map<String, Value>,
+    branches: &mut Vec<String>,
+) -> String {
+    let coll_expr = extract_attr_simple(attrs, "collection").unwrap_or_default();
+    let item_var = extract_attr_simple(attrs, "item").unwrap_or_else(|| "item".into());
+    let index_var = extract_attr_simple(attrs, "index").unwrap_or_else(|| "index".into());
+    let open = extract_attr_simple(attrs, "open").unwrap_or_default();
+    let close = extract_attr_simple(attrs, "close").unwrap_or_default();
+    let sep = extract_attr_simple(attrs, "separator").unwrap_or_default();
+
+    let coll_val = eval_ognl(&coll_expr, &Value::Object(ctx.clone()));
+    let items: Vec<(String, Value)> = match coll_val {
+        Value::Array(arr) => arr
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Value::Object(map) => map.into_iter().collect(),
+        _ => Vec::new(),
+    };
+    if items.is_empty() {
+        branches.push(format!("<foreach collection=\"{coll_expr}\"> => 0 items"));
+        return String::new();
+    }
+    branches.push(format!(
+        "<foreach collection=\"{coll_expr}\"> => {} items",
+        items.len()
+    ));
+
+    let prev_item = ctx.get(&item_var).cloned();
+    let prev_index = ctx.get(&index_var).cloned();
+
+    let mut rendered_items = Vec::new();
+    for (idx_key, item_val) in items {
+        ctx.insert(item_var.clone(), item_val);
+        ctx.insert(index_var.clone(), Value::String(idx_key));
+        let part = eval_xml_nodes(inner, ctx, branches);
+        let mut dummy = Vec::new();
+        let (_, bound_part) = bind_mybatis_placeholders(part.trim(), &Value::Object(ctx.clone()), &mut dummy);
+        rendered_items.push(bound_part);
+    }
+
+    match prev_item {
+        Some(v) => {
+            ctx.insert(item_var, v);
+        }
+        None => {
+            ctx.remove(&item_var);
+        }
+    }
+    match prev_index {
+        Some(v) => {
+            ctx.insert(index_var, v);
+        }
+        None => {
+            ctx.remove(&index_var);
+        }
+    }
+
+    format!("{open}{}{close}", rendered_items.join(&sep))
+}
+
+fn apply_trim(
+    content: &str,
+    prefix: &str,
+    suffix: &str,
+    prefix_overrides: &[&str],
+    suffix_overrides: &[&str],
+) -> String {
+    let mut s = content.trim().to_owned();
+    if s.is_empty() {
+        return String::new();
+    }
+    for po in prefix_overrides {
+        let p = po.trim_start();
+        if s.to_ascii_lowercase().starts_with(&p.to_ascii_lowercase()) {
+            s = s[p.len()..].trim_start().to_owned();
+            break;
+        }
+    }
+    for so in suffix_overrides {
+        let suf = so.trim_end();
+        if s.to_ascii_lowercase().ends_with(&suf.to_ascii_lowercase()) {
+            let cut = s.len() - suf.len();
+            s = s[..cut].trim_end().to_owned();
+            break;
+        }
+    }
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!(" {prefix}{s}{suffix} ")
+    }
+}
+
+fn bind_mybatis_placeholders(
+    sql: &str,
+    ctx: &Value,
+    bound_values: &mut Vec<String>,
+) -> (String, String) {
+    let mut param_sql = String::with_capacity(sql.len());
+    let mut exec_sql = String::with_capacity(sql.len() + 32);
+    let mut i = 0usize;
+    while i < sql.len() {
+        if sql[i..].starts_with("#{")
+            && let Some(end) = sql[i + 2..].find('}')
+        {
+            let inner = sql[i + 2..i + 2 + end].trim();
+            let expr = inner.split(',').next().unwrap_or(inner).trim();
+            let val = resolve_ctx_path(ctx, expr);
+            let lit = format_sql_literal(&val);
+            bound_values.push(format!("{expr} = {lit}"));
+            param_sql.push('?');
+            exec_sql.push_str(&lit);
+            i += 2 + end + 1;
+            continue;
+        }
+        if sql[i..].starts_with("${")
+            && let Some(end) = sql[i + 2..].find('}')
+        {
+            let expr = sql[i + 2..i + 2 + end].trim();
+            let val = resolve_ctx_path(ctx, expr);
+            let raw = match &val {
+                Value::Null => String::new(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            param_sql.push_str(&raw);
+            exec_sql.push_str(&raw);
+            i += 2 + end + 1;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        param_sql.push(ch);
+        exec_sql.push(ch);
+        i += ch.len_utf8();
+    }
+    (param_sql, exec_sql)
+}
+
+fn resolve_ctx_path(ctx: &Value, path: &str) -> Value {
+    let mut cur = ctx;
+    for raw_seg in split_path_dot_outside_brackets(path) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (base, mut rest) = if let Some(b) = seg.find('[') {
+            (&seg[..b], &seg[b..])
+        } else {
+            (seg, "")
+        };
+        if !base.is_empty() {
+            match cur {
+                Value::Object(map) => {
+                    if let Some(v) = map.get(base) {
+                        cur = v;
+                    } else {
+                        return Value::Null;
+                    }
+                }
+                _ => return Value::Null,
+            }
+        }
+        while let Some(open) = rest.find('[') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find(']') else {
+                return Value::Null;
+            };
+            let key_raw = after_open[..close].trim();
+            rest = &after_open[close + 1..];
+            if (key_raw.starts_with('\'') && key_raw.ends_with('\'') && key_raw.len() >= 2)
+                || (key_raw.starts_with('"') && key_raw.ends_with('"') && key_raw.len() >= 2)
+            {
+                let key = &key_raw[1..key_raw.len() - 1];
+                match cur {
+                    Value::Object(map) => {
+                        if let Some(v) = map.get(key) {
+                            cur = v;
+                        } else {
+                            return Value::Null;
+                        }
+                    }
+                    _ => return Value::Null,
+                }
+            } else if let Ok(idx) = key_raw.parse::<usize>() {
+                match cur {
+                    Value::Array(arr) => {
+                        if let Some(v) = arr.get(idx) {
+                            cur = v;
+                        } else {
+                            return Value::Null;
+                        }
+                    }
+                    Value::Object(map) => {
+                        if let Some(v) = map.get(key_raw) {
+                            cur = v;
+                        } else {
+                            return Value::Null;
+                        }
+                    }
+                    _ => return Value::Null,
+                }
+            } else if let Value::Object(map) = cur {
+                if let Some(v) = map.get(key_raw) {
+                    cur = v;
+                } else {
+                    return Value::Null;
+                }
+            } else {
+                return Value::Null;
+            }
+        }
+    }
+    cur.clone()
+}
+
+fn split_path_dot_outside_brackets(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, b) in path.bytes().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'[' if !in_single && !in_double => bracket_depth += 1,
+            b']' if !in_single && !in_double => bracket_depth = bracket_depth.saturating_sub(1),
+            b'.' if !in_single && !in_double && bracket_depth == 0 => {
+                parts.push(&path[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    parts
+}
+
+fn format_sql_literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => {
+            if *b {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Array(arr) => arr
+            .iter()
+            .map(format_sql_literal)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(_) => format!("'{}'", v.to_string().replace('\'', "''")),
+    }
+}
+
+pub fn lint_rendered_sql(sql: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        warnings.push("Evaluated SQL is empty".into());
+        return warnings;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("WHERE AND ") || upper.contains("WHERE OR ") {
+        warnings.push("Dangling AND/OR right after WHERE (consider wrapping in <where>)".into());
+    }
+    if upper.ends_with(" WHERE") || upper.ends_with(" SET") {
+        warnings.push("SQL ends with dangling WHERE or SET keyword".into());
+    }
+    if upper.contains("IN ()") {
+        warnings.push("Empty IN () clause detected (guard <foreach> with non-empty check)".into());
+    }
+    if upper.contains(", WHERE") || upper.contains(",\nWHERE") {
+        warnings.push("Trailing comma before WHERE (consider wrapping in <set>)".into());
+    }
+    warnings
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn read_xml_element(text: &str, start: usize) -> Option<(String, String, Option<String>, usize)> {
+    let mut i = start + 1;
+    let bytes = text.as_bytes();
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+    {
+        i += 1;
+    }
+    if i == start + 1 {
+        return None;
+    }
+    let tag = text[start + 1..i].to_owned();
+    let mut j = i;
+    let mut q: Option<u8> = None;
+    while j < bytes.len() {
+        if let Some(quote) = q {
+            if bytes[j] == quote {
+                q = None;
+            }
+        } else if bytes[j] == b'"' || bytes[j] == b'\'' {
+            q = Some(bytes[j]);
+        } else if bytes[j] == b'>' {
+            break;
+        }
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    let self_closing = j > start && bytes[j - 1] == b'/';
+    let attrs = text[i..j].to_owned();
+    let open_end = j + 1;
+    if self_closing {
+        return Some((tag, attrs, None, open_end));
+    }
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut depth = 1i32;
+    let mut cur = open_end;
+    while cur < text.len() {
+        if text[cur..].starts_with(&close_pat) {
+            depth -= 1;
+            if depth == 0 {
+                let inner = text[open_end..cur].to_owned();
+                return Some((tag, attrs, Some(inner), cur + close_pat.len()));
+            }
+            cur += close_pat.len();
+            continue;
+        }
+        if text[cur..].starts_with(&open_pat) {
+            let after = cur + open_pat.len();
+            if after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>') {
+                // Only increment depth if not self-closing
+                if let Some(gt) = text[after..].find('>') {
+                    if !text[after..after + gt].trim_end().ends_with('/') {
+                        depth += 1;
+                    }
+                    cur = after + gt + 1;
+                    continue;
+                }
+            }
+        }
+        cur += 1;
+    }
+    Some((tag, attrs, Some(text[open_end..].to_owned()), text.len()))
+}
+
+fn extract_attr_simple(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let pos = attrs.find(&needle)?;
+    let rest = attrs[pos + needle.len()..].trim_start();
+    let q = rest.chars().next()?;
+    if q != '"' && q != '\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(q)?;
+    Some(inner[..end].to_owned())
+}
+
+// --- OGNL Expression Evaluator ---
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Bang,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    And,
+    Or,
+    Plus,
+    Ident(String),
+    StaticRef(String, String),
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Null,
+}
+
+fn tokenize_ognl(s: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if s[i..].starts_with("&&") {
+            out.push(Tok::And);
+            i += 2;
+            continue;
+        }
+        if s[i..].starts_with("||") {
+            out.push(Tok::Or);
+            i += 2;
+            continue;
+        }
+        if s[i..].starts_with("==") {
+            out.push(Tok::Eq);
+            i += 2;
+            continue;
+        }
+        if s[i..].starts_with("!=") {
+            out.push(Tok::Neq);
+            i += 2;
+            continue;
+        }
+        if s[i..].starts_with("<=") {
+            out.push(Tok::Lte);
+            i += 2;
+            continue;
+        }
+        if s[i..].starts_with(">=") {
+            out.push(Tok::Gte);
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                out.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(Tok::RParen);
+                i += 1;
+            }
+            b',' => {
+                out.push(Tok::Comma);
+                i += 1;
+            }
+            b'.' => {
+                out.push(Tok::Dot);
+                i += 1;
+            }
+            b'@' => {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || bytes[j] == b'.'
+                        || bytes[j] == b'$')
+                {
+                    j += 1;
+                }
+                let cls = s[i + 1..j].to_owned();
+                if j < bytes.len() && bytes[j] == b'@' {
+                    let m_start = j + 1;
+                    let mut m_end = m_start;
+                    while m_end < bytes.len()
+                        && (bytes[m_end].is_ascii_alphanumeric()
+                            || bytes[m_end] == b'_'
+                            || bytes[m_end] == b'$')
+                    {
+                        m_end += 1;
+                    }
+                    let member = s[m_start..m_end].to_owned();
+                    out.push(Tok::StaticRef(cls, member));
+                    i = m_end;
+                } else {
+                    i = j.max(i + 1);
+                }
+            }
+            b'!' => {
+                out.push(Tok::Bang);
+                i += 1;
+            }
+            b'<' => {
+                out.push(Tok::Lt);
+                i += 1;
+            }
+            b'>' => {
+                out.push(Tok::Gt);
+                i += 1;
+            }
+            b'+' => {
+                out.push(Tok::Plus);
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                let q = bytes[i] as char;
+                i += 1;
+                let mut val = String::new();
+                while i < bytes.len() {
+                    let ch = s[i..].chars().next().unwrap();
+                    if ch == '\\' && i + 1 < bytes.len() {
+                        let next = s[i + 1..].chars().next().unwrap();
+                        val.push(next);
+                        i += 1 + next.len_utf8();
+                    } else if ch == q {
+                        i += 1;
+                        break;
+                    } else {
+                        val.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                out.push(Tok::Str(val));
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                let n = s[start..i].parse::<f64>().unwrap_or(0.0);
+                out.push(Tok::Num(n));
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &s[start..i];
+                match word {
+                    "and" => out.push(Tok::And),
+                    "or" => out.push(Tok::Or),
+                    "not" => out.push(Tok::Bang),
+                    "eq" => out.push(Tok::Eq),
+                    "neq" => out.push(Tok::Neq),
+                    "lt" => out.push(Tok::Lt),
+                    "lte" => out.push(Tok::Lte),
+                    "gt" => out.push(Tok::Gt),
+                    "gte" => out.push(Tok::Gte),
+                    "true" => out.push(Tok::Bool(true)),
+                    "false" => out.push(Tok::Bool(false)),
+                    "null" => out.push(Tok::Null),
+                    _ => out.push(Tok::Ident(word.to_owned())),
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+struct OgnlParser<'a> {
+    tokens: &'a [Tok],
+    pos: usize,
+    ctx: &'a Value,
+}
+
+impl<'a> OgnlParser<'a> {
+    fn peek(&self) -> Option<&Tok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Value {
+        let mut lhs = self.parse_and();
+        while matches!(self.peek(), Some(Tok::Or)) {
+            self.pos += 1;
+            let rhs = self.parse_and();
+            lhs = Value::Bool(to_bool(&lhs) || to_bool(&rhs));
+        }
+        lhs
+    }
+
+    fn parse_and(&mut self) -> Value {
+        let mut lhs = self.parse_eq();
+        while matches!(self.peek(), Some(Tok::And)) {
+            self.pos += 1;
+            let rhs = self.parse_eq();
+            lhs = Value::Bool(to_bool(&lhs) && to_bool(&rhs));
+        }
+        lhs
+    }
+
+    fn parse_eq(&mut self) -> Value {
+        let mut lhs = self.parse_cmp();
+        while let Some(op) = self.peek().cloned() {
+            match op {
+                Tok::Eq => {
+                    self.pos += 1;
+                    let rhs = self.parse_cmp();
+                    lhs = Value::Bool(ognl_eq(&lhs, &rhs));
+                }
+                Tok::Neq => {
+                    self.pos += 1;
+                    let rhs = self.parse_cmp();
+                    lhs = Value::Bool(!ognl_eq(&lhs, &rhs));
+                }
+                _ => break,
+            }
+        }
+        lhs
+    }
+
+    fn parse_cmp(&mut self) -> Value {
+        let mut lhs = self.parse_add();
+        while let Some(op) = self.peek().cloned() {
+            match op {
+                Tok::Lt | Tok::Lte | Tok::Gt | Tok::Gte => {
+                    self.pos += 1;
+                    let rhs = self.parse_add();
+                    let cmp = compare_nums(&lhs, &rhs);
+                    let res = match (cmp, op) {
+                        (Some(c), Tok::Lt) => c < 0,
+                        (Some(c), Tok::Lte) => c <= 0,
+                        (Some(c), Tok::Gt) => c > 0,
+                        (Some(c), Tok::Gte) => c >= 0,
+                        _ => false,
+                    };
+                    lhs = Value::Bool(res);
+                }
+                _ => break,
+            }
+        }
+        lhs
+    }
+
+    fn parse_add(&mut self) -> Value {
+        let mut lhs = self.parse_unary();
+        while matches!(self.peek(), Some(Tok::Plus)) {
+            self.pos += 1;
+            let rhs = self.parse_unary();
+            lhs = match (&lhs, &rhs) {
+                (Value::String(a), _) => Value::String(format!("{a}{}", value_as_str(&rhs))),
+                (_, Value::String(b)) => Value::String(format!("{}{b}", value_as_str(&lhs))),
+                _ => Value::Number(
+                    serde_json::Number::from_f64(to_num(&lhs).unwrap_or(0.0) + to_num(&rhs).unwrap_or(0.0))
+                        .unwrap_or_else(|| serde_json::Number::from(0)),
+                ),
+            };
+        }
+        lhs
+    }
+
+    fn parse_unary(&mut self) -> Value {
+        if matches!(self.peek(), Some(Tok::Bang)) {
+            self.pos += 1;
+            let v = self.parse_unary();
+            return Value::Bool(!to_bool(&v));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Value {
+        let mut val = self.parse_primary();
+        while matches!(self.peek(), Some(Tok::Dot)) {
+            self.pos += 1;
+            let Some(Tok::Ident(member)) = self.peek().cloned() else {
+                break;
+            };
+            self.pos += 1;
+            if matches!(self.peek(), Some(Tok::LParen)) {
+                let args = self.parse_arg_list();
+                val = call_ognl_method(&val, &member, &args);
+            } else {
+                val = match (&val, member.as_str()) {
+                    (Value::Object(map), m) => map.get(m).cloned().unwrap_or(Value::Null),
+                    (Value::Array(arr), "size" | "length") => {
+                        Value::Number(serde_json::Number::from(arr.len()))
+                    }
+                    (Value::String(s), "length") => {
+                        Value::Number(serde_json::Number::from(s.len()))
+                    }
+                    _ => Value::Null,
+                };
+            }
+        }
+        val
+    }
+
+    fn parse_primary(&mut self) -> Value {
+        let Some(tok) = self.peek().cloned() else {
+            return Value::Null;
+        };
+        match tok {
+            Tok::LParen => {
+                self.pos += 1;
+                let v = self.parse_or();
+                if matches!(self.peek(), Some(Tok::RParen)) {
+                    self.pos += 1;
+                }
+                v
+            }
+            Tok::Str(s) => {
+                self.pos += 1;
+                Value::String(s)
+            }
+            Tok::Num(n) => {
+                self.pos += 1;
+                serde_json::Number::from_f64(n)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            }
+            Tok::Bool(b) => {
+                self.pos += 1;
+                Value::Bool(b)
+            }
+            Tok::Null => {
+                self.pos += 1;
+                Value::Null
+            }
+            Tok::Ident(name) => {
+                self.pos += 1;
+                match self.ctx {
+                    Value::Object(map) => map.get(&name).cloned().unwrap_or(Value::Null),
+                    _ => Value::Null,
+                }
+            }
+            Tok::StaticRef(cls, member) => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(Tok::LParen)) {
+                    let args = self.parse_arg_list();
+                    eval_static_ognl(&cls, &member, &args)
+                } else {
+                    Value::String(member)
+                }
+            }
+            _ => {
+                self.pos += 1;
+                Value::Null
+            }
+        }
+    }
+
+    fn parse_arg_list(&mut self) -> Vec<Value> {
+        if !matches!(self.peek(), Some(Tok::LParen)) {
+            return Vec::new();
+        }
+        self.pos += 1;
+        let mut args = Vec::new();
+        while !matches!(self.peek(), Some(Tok::RParen) | None) {
+            args.push(self.parse_or());
+            if matches!(self.peek(), Some(Tok::Comma)) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(), Some(Tok::RParen)) {
+            self.pos += 1;
+        }
+        args
+    }
+}
+
+fn eval_static_ognl(_cls: &str, method: &str, args: &[Value]) -> Value {
+    let arg0 = args.first().unwrap_or(&Value::Null);
+    match method {
+        "isBlank" => Value::Bool(match arg0 {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            _ => false,
+        }),
+        "isNotBlank" => Value::Bool(!match arg0 {
+            Value::Null => true,
+            Value::String(s) => s.trim().is_empty(),
+            _ => false,
+        }),
+        "isEmpty" => Value::Bool(match arg0 {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        }),
+        "isNotEmpty" => Value::Bool(!match arg0 {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        }),
+        "isNull" => Value::Bool(matches!(arg0, Value::Null)),
+        "nonNull" => Value::Bool(!matches!(arg0, Value::Null)),
+        "equals" => {
+            if args.len() >= 2 {
+                Value::Bool(ognl_eq(&args[0], &args[1]))
+            } else {
+                Value::Bool(false)
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn call_ognl_method(recv: &Value, method: &str, args: &[Value]) -> Value {
+    match (recv, method) {
+        (Value::String(s), "length") => Value::Number(serde_json::Number::from(s.len())),
+        (Value::String(s), "isEmpty") => Value::Bool(s.is_empty()),
+        (Value::String(s), "isBlank") => Value::Bool(s.trim().is_empty()),
+        (Value::String(s), "trim") => Value::String(s.trim().to_owned()),
+        (Value::String(s), "toString") => Value::String(s.clone()),
+        (Value::String(s), "toLowerCase") => Value::String(s.to_lowercase()),
+        (Value::String(s), "toUpperCase") => Value::String(s.to_uppercase()),
+        (Value::String(s), "contains") => {
+            let needle = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(s.contains(&needle))
+        }
+        (Value::String(s), "equals") => {
+            let other = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(s == &other)
+        }
+        (Value::String(s), "equalsIgnoreCase") => {
+            let other = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(s.eq_ignore_ascii_case(&other))
+        }
+        (Value::String(s), "startsWith") => {
+            let prefix = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(s.starts_with(&prefix))
+        }
+        (Value::String(s), "endsWith") => {
+            let suffix = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(s.ends_with(&suffix))
+        }
+        (Value::String(s), "indexOf") => {
+            let needle = args.first().map(value_as_str).unwrap_or_default();
+            let idx = s.find(&needle).map(|i| i as i64).unwrap_or(-1);
+            Value::Number(serde_json::Number::from(idx))
+        }
+        (Value::String(s), "substring") => {
+            let start = args.first().and_then(to_num).unwrap_or(0.0).max(0.0) as usize;
+            let chars: Vec<char> = s.chars().collect();
+            let s_idx = start.min(chars.len());
+            let e_idx = args
+                .get(1)
+                .and_then(to_num)
+                .map(|n| (n.max(0.0) as usize).min(chars.len()))
+                .unwrap_or(chars.len())
+                .max(s_idx);
+            Value::String(chars[s_idx..e_idx].iter().collect())
+        }
+        (Value::Array(arr), "size" | "length") => Value::Number(serde_json::Number::from(arr.len())),
+        (Value::Array(arr), "isEmpty") => Value::Bool(arr.is_empty()),
+        (Value::Object(map), "size") => Value::Number(serde_json::Number::from(map.len())),
+        (Value::Object(map), "isEmpty") => Value::Bool(map.is_empty()),
+        (Value::Object(map), "containsKey") => {
+            let k = args.first().map(value_as_str).unwrap_or_default();
+            Value::Bool(map.contains_key(&k))
+        }
+        (Value::Object(map), "get") => {
+            let k = args.first().map(value_as_str).unwrap_or_default();
+            map.get(&k).cloned().unwrap_or(Value::Null)
+        }
+        (Value::Object(map), m) if args.is_empty() && (m.starts_with("get") || m.starts_with("is")) => {
+            let field = normalize_ognl_segment(m);
+            map.get(&field).cloned().unwrap_or(Value::Null)
+        }
+        (Value::Null, "isEmpty") => Value::Bool(true),
+        (Value::Null, "size") => Value::Number(serde_json::Number::from(0)),
+        _ => Value::Null,
+    }
+}
+
+/// Converts a JavaBean getter/method segment like `getUserName()` or `isActive()` into `userName` / `active`.
+pub fn normalize_ognl_segment(seg: &str) -> String {
+    let base = seg.split('(').next().unwrap_or(seg).trim();
+    if let Some(rest) = base.strip_prefix("get")
+        && let Some(first) = rest.chars().next()
+        && first.is_ascii_uppercase()
+    {
+        let mut out = String::with_capacity(rest.len());
+        out.push(first.to_ascii_lowercase());
+        out.push_str(&rest[first.len_utf8()..]);
+        return out;
+    }
+    if let Some(rest) = base.strip_prefix("is")
+        && let Some(first) = rest.chars().next()
+        && first.is_ascii_uppercase()
+    {
+        let mut out = String::with_capacity(rest.len());
+        out.push(first.to_ascii_lowercase());
+        out.push_str(&rest[first.len_utf8()..]);
+        return out;
+    }
+    base.to_owned()
+}
+
+/// Extracts member access chains such as `user.getDept().getDeptName().trim()` from an OGNL expression.
+pub fn extract_ognl_member_chains(expr: &str) -> Vec<Vec<String>> {
+    let mut chains = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && (in_single || in_double) {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'@' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'@' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if !in_single && !in_double && (b.is_ascii_alphabetic() || b == b'_') {
+            let mut segs = Vec::new();
+            loop {
+                let seg_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let mut seg = expr[seg_start..i].to_owned();
+                let mut ws = i;
+                while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                    ws += 1;
+                }
+                if ws < bytes.len() && bytes[ws] == b'(' {
+                    // Consume matching (...) for chained method call
+                    let mut depth = 0i32;
+                    let mut j = ws;
+                    while j < bytes.len() {
+                        if bytes[j] == b'(' {
+                            depth += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    seg.push_str("()");
+                    i = j;
+                }
+                segs.push(seg);
+                if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if !segs.is_empty()
+                && !(segs.len() == 1
+                    && matches!(
+                        segs[0].as_str(),
+                        "null" | "true" | "false" | "and" | "or" | "not" | "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "in" | "new" | "instanceof"
+                    ))
+            {
+                chains.push(segs);
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    chains
+}
+
+fn value_as_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn to_bool(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(s) => !s.is_empty() && !s.eq_ignore_ascii_case("false"),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+fn to_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn compare_nums(a: &Value, b: &Value) -> Option<i32> {
+    let na = to_num(a)?;
+    let nb = to_num(b)?;
+    na.partial_cmp(&nb).map(|o| match o {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
+}
+
+fn ognl_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Number(_), Value::Number(_)) => compare_nums(a, b) == Some(0),
+        (Value::String(sa), Value::String(sb)) => sa == sb,
+        (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
+        _ => a == b,
+    }
+}
+
+pub fn render_ognl_summary(ctx: &BTreeMap<String, Value>) -> String {
+    serde_json::to_string(ctx).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn evaluates_dynamic_xml_with_where_if_and_foreach() {
+        let xml = r#"
+        SELECT * FROM sys_user
+        <where>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="ids != null and ids.size() > 0">
+                AND id IN
+                <foreach collection="ids" item="id" open="(" separator="," close=")">
+                    #{id}
+                </foreach>
+            </if>
+        </where>
+        "#;
+        let res = evaluate_dynamic_sql(
+            xml,
+            &json!({ "status": "ACTIVE", "ids": [1, 2, 3] }),
+            None,
+            &[],
+        );
+        assert!(res.executable_sql.contains("WHERE status = 'ACTIVE'"));
+        assert!(res.executable_sql.contains("AND id IN (1,2,3)"));
+        assert!(res.lint_warnings.is_empty());
+    }
+
+    #[test]
+    fn detects_single_char_ognl_pitfall() {
+        let v = validate_ognl_expression("flag == '1'");
+        assert!(v.valid);
+        assert!(!v.warnings.is_empty());
+    }
+}

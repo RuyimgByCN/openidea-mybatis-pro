@@ -1,0 +1,3132 @@
+use crate::codegen::{
+    CrudGenConfig, entity_to_ddl, generate_crud, generate_mapper_testcase,
+    generate_or_merge_shared_test_config, merge_incremental_xml, render_mapper_xml, sql_to_mybatis,
+};
+use crate::diagnostics::{
+    WRAPPER_COLUMN_METHODS, extract_wrapper_var_bindings, infer_wrapper_entity_before,
+    inspect_project,
+};
+use crate::dynamic_sql::normalize_ognl_segment;
+use crate::index::ProjectCache;
+use crate::method_name_sql::{complete_method_name, generate_sql_from_method_name};
+use crate::model::{
+    DdlTable, EntityClass, MapperInterface, MyBatisProjectModel, SqlDialect, StatementKind,
+    XmlMapper,
+};
+use crate::parser_java::{
+    add_param_annotations_edit, annotation_to_xml_edit, insert_mapper_method_edit,
+    insert_sql_annotation_edit,
+};
+use crate::parser_xml::{
+    insert_result_map_entries_edit, insert_xml_statement_edit, wrap_cdata_comparison_edits,
+    xml_to_annotation_sql,
+};
+use crate::text_util::{LineIndex, ident_word_at, position_contains, simple_name, snake_to_camel};
+use openidea_plugin::file_actions::{FileAction, FileOperation};
+use openidea_plugin::hover::Hover;
+use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
+use openidea_plugin::language_features::{
+    CodeLens, DocumentLink, DocumentSymbol, FoldRange, GutterAction, Highlight, Injection,
+};
+use openidea_plugin::providers::{
+    CodeAction, CompletionItem, CompletionKind, CompletionList, Document as ProviderDoc,
+    LineMarker,
+};
+use openidea_plugin::search::{SearchItem, SearchPage, SearchTarget};
+use openidea_plugin::{Location, Position, Range, TextEdit, host};
+
+/// Resolves completion list (API 1.16 `incomplete = true` for dynamic method names in Java/Kotlin,
+/// plus MyBatis XML completions for #{}, ${}, OGNL, resultMap, refid, and DDL columns/tables).
+pub fn provide_completion_list(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> CompletionList {
+    model.ensure_lookup();
+    let idx = LineIndex::new(&doc.text);
+    let Some(offset) = idx.offset(&doc.text, at) else {
+        return CompletionList::default();
+    };
+
+    if doc.language == "xml" {
+        let items = provide_xml_completions(model, doc, &idx, offset, at);
+        return CompletionList {
+            items,
+            incomplete: false,
+        };
+    }
+
+    if doc.language == "java" || doc.language == "kotlin" {
+        return provide_jvm_completions(model, doc, &idx, offset, at);
+    }
+
+    if doc.language == "yaml" || doc.language == "properties" {
+        return CompletionList {
+            items: provide_spring_config_completions(doc, &idx, offset),
+            incomplete: false,
+        };
+    }
+
+    CompletionList::default()
+}
+
+fn provide_jvm_completions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    idx: &LineIndex,
+    offset: usize,
+    at: Position,
+) -> CompletionList {
+    let mut items = Vec::new();
+    let mut incomplete = false;
+
+    // Check if caret is inside a Mapper interface
+    let mapper_opt = model
+        .all_mappers()
+        .into_iter()
+        .find(|m| m.path == doc.path);
+
+    let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let before_caret = &doc.text[line_start..offset];
+
+    // 0a. QueryWrapper / UpdateWrapper string column completion: e.g. `.eq("user_`
+    if let Some(q_open) = before_caret.rfind('"')
+        && !before_caret[q_open + 1..].contains('"')
+    {
+        let before_quote = before_caret[..q_open].trim_end();
+        if let Some(before_paren) = before_quote.strip_suffix('(') {
+            let trimmed_m = before_paren.trim_end();
+            if let Some(dot_rel) = trimmed_m.rfind('.') {
+                let m_name = trimmed_m[dot_rel + 1..].trim();
+                if WRAPPER_COLUMN_METHODS.contains(&m_name) {
+                    let abs_dot = line_start + dot_rel;
+                    let bindings = extract_wrapper_var_bindings(&doc.text);
+                    let ent_opt = infer_wrapper_entity_before(&doc.text, abs_dot, &bindings)
+                        .and_then(|en| model.resolve_entity(&en));
+                    let tbl_opt = ent_opt
+                        .as_ref()
+                        .and_then(|e| model.resolve_table(&e.table_name))
+                        .or_else(|| model.all_tables().into_iter().next());
+                    if let Some(tbl) = tbl_opt {
+                        let typed = before_caret[q_open + 1..].trim_start().to_ascii_lowercase();
+                        let replace_range = idx.range(&doc.text, line_start + q_open + 1, offset);
+                        for (order, col) in tbl.columns.iter().enumerate() {
+                            if !typed.is_empty()
+                                && !col.name.to_ascii_lowercase().starts_with(&typed)
+                            {
+                                continue;
+                            }
+                            let mut ci = CompletionItem::new(&col.name, CompletionKind::Field);
+                            ci.insert_text = col.name.clone();
+                            ci.replace = Some(replace_range);
+                            ci.detail = Some(if col.comment.is_empty() {
+                                format!("{} ({})", col.sql_type, tbl.name)
+                            } else {
+                                format!("{} — {} ({})", col.sql_type, col.comment, tbl.name)
+                            });
+                            ci.sort_text = Some(format!("0{order:03}"));
+                            items.push(ci);
+                        }
+                        return CompletionList {
+                            items,
+                            incomplete: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 0b. Caller-site Mapper completion: e.g. `userMapper.findBy...` in Service/Controller/Test
+    if mapper_opt.is_none()
+        && let Some((recv, partial, part_start_abs)) = extract_member_call_at(before_caret, line_start)
+        && let Some(type_name) = infer_local_or_field_type(&doc.text, recv)
+        && let Some(target_mapper) = model
+            .all_mappers()
+            .into_iter()
+            .find(|m| m.simple_name == simple_name(&type_name) || m.fqn == type_name)
+    {
+        let replace_range = idx.range(&doc.text, part_start_abs, offset);
+        let partial_low = partial.to_ascii_lowercase();
+        let mut existing_names = std::collections::BTreeSet::new();
+        for (order, m) in target_mapper.methods.iter().enumerate() {
+            existing_names.insert(m.name.clone());
+            if !partial_low.is_empty() && !m.name.to_ascii_lowercase().starts_with(&partial_low) {
+                continue;
+            }
+            let args_sig = m
+                .params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut it = CompletionItem::new(
+                &format!("{}({args_sig})", m.name),
+                CompletionKind::Method,
+            );
+            it.insert_text = format!("{}({})", m.name, if m.params.is_empty() { "" } else { "$0" });
+            it.snippet = !m.params.is_empty();
+            it.replace = Some(replace_range);
+            it.detail = Some(format!(
+                "Existing {} method -> {}",
+                target_mapper.simple_name, m.return_type
+            ));
+            it.sort_text = Some(format!("0{order:03}"));
+            items.push(it);
+        }
+
+        if !partial.is_empty() {
+            let inferred_name = target_mapper
+                .simple_name
+                .trim_end_matches("Mapper")
+                .trim_end_matches("Dao");
+            let entity = target_mapper
+                .entity_type
+                .as_deref()
+                .and_then(|et| model.resolve_entity(et))
+                .or_else(|| model.resolve_entity(inferred_name));
+            let table = entity
+                .as_ref()
+                .and_then(|e| model.resolve_table(&e.table_name))
+                .or_else(|| model.all_tables().into_iter().next());
+            let dynamic = complete_method_name(partial, entity.as_ref(), table.as_ref());
+            for (order, (label, _sig, detail)) in dynamic.into_iter().enumerate() {
+                if existing_names.contains(&label) {
+                    continue;
+                }
+                let mut it = CompletionItem::new(&label, CompletionKind::Method);
+                it.insert_text = format!("{label}($0)");
+                it.snippet = true;
+                it.replace = Some(replace_range);
+                it.detail = Some(format!(
+                    "Generate in {} -> {}",
+                    target_mapper.simple_name, detail
+                ));
+                it.sort_text = Some(format!("1{order:03}"));
+                items.push(it);
+            }
+        }
+        return CompletionList {
+            items,
+            incomplete: !partial.is_empty(),
+        };
+    }
+
+    // Check `<methodStem>.sql` postfix shortcut inside Mapper interface (Java / Kotlin)
+    if let Some(m) = &mapper_opt {
+        let entity = m
+            .entity_type
+            .as_deref()
+            .and_then(|et| model.resolve_entity(et));
+        let table = entity
+            .as_ref()
+            .and_then(|e| model.resolve_table(&e.table_name))
+            .or_else(|| model.all_tables().into_iter().next());
+        let tail = before_caret
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '{' | ';' | ',' | '<' | '>'))
+            .last()
+            .unwrap_or("");
+        if let Some((stem, sub)) = tail.split_once('.')
+            && !stem.is_empty()
+            && "sql".starts_with(sub)
+            && let Some(out) = generate_sql_from_method_name(stem, entity.as_ref(), table.as_ref(), true)
+        {
+            let stem_start = offset - tail.len();
+            let replace_range = idx.range(&doc.text, stem_start, offset);
+            let mut it = CompletionItem::new(&format!("{stem}.sql"), CompletionKind::Snippet);
+            it.insert_text = if doc.language == "kotlin" {
+                out.kotlin_signature.clone()
+            } else {
+                out.java_signature.clone()
+            };
+            it.replace = Some(replace_range);
+            it.detail = Some(format!("Postfix .sql -> {} method + XML", out.method_name));
+            it.documentation = Some(out.xml_statement);
+            it.sort_text = Some("000".into());
+            items.push(it);
+            return CompletionList {
+                items,
+                incomplete: false,
+            };
+        }
+    }
+
+    if let Some((word_start, word_end, word)) = ident_word_at(&doc.text, offset) {
+        let entity = mapper_opt
+            .as_ref()
+            .and_then(|m| m.entity_type.as_deref())
+            .and_then(|et| model.resolve_entity(et));
+        let table = entity
+            .as_ref()
+            .and_then(|e| model.resolve_table(&e.table_name))
+            .or_else(|| model.all_tables().into_iter().next());
+
+        let dynamic = complete_method_name(word, entity.as_ref(), table.as_ref());
+        if !dynamic.is_empty() {
+            incomplete = true;
+            let replace_range = idx.range(&doc.text, word_start, word_end);
+            for (order, (label, insert_text, detail)) in dynamic.into_iter().enumerate() {
+                let mut item = CompletionItem::new(&label, CompletionKind::Method);
+                item.insert_text = insert_text;
+                item.detail = Some(detail);
+                item.replace = Some(replace_range);
+                item.sort_text = Some(format!("{order:03}"));
+                items.push(item);
+            }
+        }
+    }
+
+    // Also offer @Param / @Select snippets inside Mapper files
+    if mapper_opt.is_some() && items.is_empty() {
+        let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
+        let prefix = doc.text[line_start..offset].trim();
+        if prefix.starts_with('@') {
+            for (lbl, ins, doc_s) in [
+                ("@Param(\"\")", "@Param(\"${1:name}\") $0", "MyBatis parameter binding name"),
+                ("@Select(\"\")", "@Select(\"SELECT * FROM ${1:table} WHERE ${2:id} = #{${3:id}}\")$0", "MyBatis @Select SQL"),
+                ("@Insert(\"\")", "@Insert(\"INSERT INTO ${1:table} (${2:col}) VALUES (#{${3:val}})\")$0", "MyBatis @Insert SQL"),
+                ("@Update(\"\")", "@Update(\"UPDATE ${1:table} SET ${2:col} = #{${3:val}} WHERE id = #{id}\")$0", "MyBatis @Update SQL"),
+                ("@Delete(\"\")", "@Delete(\"DELETE FROM ${1:table} WHERE id = #{id}\")$0", "MyBatis @Delete SQL"),
+                ("@ResultMap(\"\")", "@ResultMap(\"${1:BaseResultMap}\")$0", "Bind method to XML resultMap"),
+            ] {
+                let mut it = CompletionItem::new(lbl, CompletionKind::Snippet);
+                it.insert_text = ins.into();
+                it.snippet = true;
+                it.detail = Some(doc_s.into());
+                items.push(it);
+            }
+        }
+        let _ = at;
+    }
+
+    CompletionList {
+        items,
+        incomplete,
+    }
+}
+
+fn provide_xml_completions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    _idx: &LineIndex,
+    offset: usize,
+    at: Position,
+) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    let xml = model
+        .all_xmls()
+        .into_iter()
+        .find(|x| x.path == doc.path);
+    let ns = xml.as_ref().map(|x| x.namespace.as_str()).unwrap_or("");
+    let mapper = model
+        .all_mappers()
+        .into_iter()
+        .find(|m| m.fqn == ns);
+
+    let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let before_caret = &doc.text[line_start..offset];
+
+    // 1. Inside #{...} or ${...}
+    if let Some(open_idx) = before_caret.rfind("#{").or_else(|| before_caret.rfind("${"))
+        && !before_caret[open_idx..].contains('}')
+    {
+        let typed_param = before_caret[open_idx + 2..].trim_start();
+        let stmt = xml
+            .as_ref()
+            .and_then(|x| x.statements.iter().find(|s| position_contains(s.full_range, at)));
+        let method_opt = mapper
+            .as_ref()
+            .and_then(|m| stmt.and_then(|st| m.methods.iter().find(|mm| mm.name == st.id)));
+        let standalone_ent = stmt
+            .and_then(|st| st.parameter_type.as_deref())
+            .and_then(|pt| model.resolve_entity(simple_name(pt)));
+
+        if let Some((path_prefix, _partial)) = typed_param.rsplit_once('.') {
+            let segs: Vec<&str> = path_prefix.split('.').collect();
+            if let Some(ChainTarget::Entity(ent)) = resolve_chain_target(
+                model,
+                method_opt,
+                standalone_ent.as_ref(),
+                &segs,
+            ) {
+                for f in model.all_entity_fields(&ent) {
+                    let mut fi = CompletionItem::new(&f.name, CompletionKind::Field);
+                    fi.detail = Some(format!("{} -> {}", f.java_type, f.column_name));
+                    items.push(fi);
+                }
+                return items;
+            }
+        }
+
+        if let Some(method) = method_opt {
+            for p in &method.params {
+                let pname = p.effective_mybatis_name();
+                let mut it = CompletionItem::new(pname, CompletionKind::Variable);
+                it.detail = Some(format!("Param `{}`", p.java_type));
+                items.push(it);
+                if let Some(ent) = model.resolve_entity(simple_name(&p.java_type)) {
+                    for f in model.all_entity_fields(&ent) {
+                        let label = if method.params.len() == 1 && p.param_annotation.is_none() {
+                            f.name.clone()
+                        } else {
+                            format!("{pname}.{}", f.name)
+                        };
+                        let mut fi = CompletionItem::new(&label, CompletionKind::Field);
+                        fi.detail = Some(format!("{} -> {}", f.java_type, f.column_name));
+                        items.push(fi);
+                    }
+                }
+            }
+        } else if let Some(ent) = &standalone_ent {
+            for f in model.all_entity_fields(ent) {
+                let mut fi = CompletionItem::new(&f.name, CompletionKind::Field);
+                fi.detail = Some(format!("parameterType {} -> {}", ent.simple_name, f.column_name));
+                items.push(fi);
+            }
+        }
+
+        if let Some(st) = stmt {
+            for pr in &st.params {
+                for fv in &pr.in_foreach_vars {
+                    let mut fi = CompletionItem::new(fv, CompletionKind::Variable);
+                    fi.detail = Some("<foreach> item var".into());
+                    items.push(fi);
+                }
+                for bv in &pr.in_bind_vars {
+                    let mut fi = CompletionItem::new(bv, CompletionKind::Variable);
+                    fi.detail = Some("<bind> variable".into());
+                    items.push(fi);
+                }
+            }
+        }
+
+        for opt in [
+            "jdbcType=VARCHAR",
+            "jdbcType=BIGINT",
+            "jdbcType=INTEGER",
+            "jdbcType=DECIMAL",
+            "jdbcType=TIMESTAMP",
+            "typeHandler=org.apache.ibatis.type.EnumTypeHandler",
+            "typeHandler=org.apache.ibatis.type.EnumOrdinalTypeHandler",
+            "typeHandler=com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler",
+        ] {
+            let mut it = CompletionItem::new(opt, CompletionKind::Property);
+            it.detail = Some("MyBatis parameter option".into());
+            items.push(it);
+        }
+        return items;
+    }
+
+    // 1c. Inside typeHandler="..." attribute
+    if let Some(th_idx) = before_caret.rfind("typeHandler=\"")
+        && !before_caret[th_idx + "typeHandler=\"".len()..].contains('"')
+    {
+        for (fqn, desc) in [
+            ("com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler", "MyBatis-Plus Jackson JSON TypeHandler"),
+            ("com.baomidou.mybatisplus.extension.handlers.FastjsonTypeHandler", "MyBatis-Plus Fastjson TypeHandler"),
+            ("com.baomidou.mybatisplus.extension.handlers.GsonTypeHandler", "MyBatis-Plus Gson TypeHandler"),
+            ("org.apache.ibatis.type.EnumTypeHandler", "MyBatis Enum Name TypeHandler"),
+            ("org.apache.ibatis.type.EnumOrdinalTypeHandler", "MyBatis Enum Ordinal TypeHandler"),
+            ("org.apache.ibatis.type.LocalDateTimeTypeHandler", "MyBatis LocalDateTime TypeHandler"),
+            ("org.apache.ibatis.type.LocalDateTypeHandler", "MyBatis LocalDate TypeHandler"),
+            ("org.apache.ibatis.type.BlobTypeHandler", "MyBatis BLOB TypeHandler"),
+            ("org.apache.ibatis.type.ClobTypeHandler", "MyBatis CLOB TypeHandler"),
+        ] {
+            let mut it = CompletionItem::new(fqn, CompletionKind::Class);
+            it.detail = Some(desc.into());
+            items.push(it);
+        }
+        for ent in model.all_entities() {
+            if ent.simple_name.ends_with("TypeHandler") {
+                let mut it = CompletionItem::new(&ent.fqn, CompletionKind::Class);
+                it.detail = Some("Project TypeHandler".into());
+                items.push(it);
+            }
+        }
+        return items;
+    }
+
+    // 1d. Inside resultType="..." / parameterType="..." / ofType="..." / javaType="..."
+    if ["resultType=\"", "parameterType=\"", "ofType=\"", "javaType=\""]
+        .iter()
+        .any(|attr| {
+            before_caret
+                .rfind(attr)
+                .is_some_and(|idx_a| !before_caret[idx_a + attr.len()..].contains('"'))
+        })
+    {
+        for ent in model.all_entities() {
+            let mut it = CompletionItem::new(&ent.fqn, CompletionKind::Class);
+            it.detail = Some(format!("Entity (table `{}`)", ent.table_name));
+            items.push(it);
+            if let Some(alias) = &ent.type_alias {
+                let mut ai = CompletionItem::new(alias, CompletionKind::Class);
+                ai.detail = Some(format!("@Alias -> {}", ent.fqn));
+                items.push(ai);
+            }
+        }
+        for (alias, target) in &model.merged_config.type_aliases {
+            let mut ai = CompletionItem::new(alias, CompletionKind::Class);
+            ai.detail = Some(format!("TypeAlias -> {target}"));
+            items.push(ai);
+        }
+        for builtin in [
+            "string", "long", "int", "integer", "boolean", "decimal", "date", "map", "hashmap",
+        ] {
+            let mut bi = CompletionItem::new(builtin, CompletionKind::Keyword);
+            bi.detail = Some("MyBatis built-in TypeAlias".into());
+            items.push(bi);
+        }
+        return items;
+    }
+
+    // 1b. Inside keyProperty="..."
+    if let Some(kp_idx) = before_caret.rfind("keyProperty=\"")
+        && !before_caret[kp_idx + "keyProperty=\"".len()..].contains('"')
+    {
+        let stmt = xml
+            .as_ref()
+            .and_then(|x| x.statements.iter().find(|s| position_contains(s.full_range, at)));
+        let method = mapper.as_ref().and_then(|m| {
+            stmt.and_then(|st| m.methods.iter().find(|mm| mm.name == st.id))
+        });
+        let target_ent = stmt
+            .and_then(|st| st.parameter_type.as_deref())
+            .and_then(|pt| model.resolve_entity(simple_name(pt)))
+            .or_else(|| {
+                method.and_then(|mm| {
+                    mm.params
+                        .first()
+                        .and_then(|p| model.resolve_entity(simple_name(&p.java_type)))
+                })
+            })
+            .or_else(|| {
+                mapper
+                    .as_ref()
+                    .and_then(|m| m.entity_type.as_deref())
+                    .and_then(|et| model.resolve_entity(simple_name(et)))
+            });
+        if let Some(ent) = target_ent {
+            for f in model.all_entity_fields(&ent) {
+                let mut it = CompletionItem::new(&f.name, CompletionKind::Field);
+                it.detail = Some(format!("keyProperty -> {} ({})", f.column_name, f.java_type));
+                items.push(it);
+            }
+        }
+        return items;
+    }
+
+    // 2. Inside refid="..."
+    if before_caret.contains("refid=\"") && !before_caret.ends_with('"') {
+        if let Some(x) = &xml {
+            for frag in &x.sql_fragments {
+                let mut it = CompletionItem::new(&frag.id, CompletionKind::Reference);
+                it.detail = Some("<sql> fragment in current XML".into());
+                items.push(it);
+            }
+        }
+        return items;
+    }
+
+    // 3. Inside resultMap="..."
+    if before_caret.contains("resultMap=\"") && !before_caret.ends_with('"') {
+        if let Some(x) = &xml {
+            for rm in &x.result_maps {
+                let mut it = CompletionItem::new(&rm.id, CompletionKind::Class);
+                it.detail = Some(format!("type={}", rm.type_name));
+                items.push(it);
+            }
+        }
+        return items;
+    }
+
+    // 4. Inside test="..." OGNL expression
+    if let Some(test_idx) = before_caret.rfind("test=\"")
+        && !before_caret[test_idx + "test=\"".len()..].contains('"')
+    {
+        let ognl_typed = &before_caret[test_idx + "test=\"".len()..];
+        let token_tail = ognl_typed
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | '!' | '&' | '|'))
+            .last()
+            .unwrap_or("");
+        let stmt = xml
+            .as_ref()
+            .and_then(|x| x.statements.iter().find(|s| position_contains(s.full_range, at)));
+        let method_opt = mapper
+            .as_ref()
+            .and_then(|m| stmt.and_then(|st| m.methods.iter().find(|mm| mm.name == st.id)));
+        let standalone_ent = stmt
+            .and_then(|st| st.parameter_type.as_deref())
+            .and_then(|pt| model.resolve_entity(simple_name(pt)));
+
+        // Dotted OGNL property/getter completion e.g. test="user.getDept().
+        if let Some((path_prefix, _)) = token_tail.rsplit_once('.') {
+            let segs: Vec<&str> = path_prefix.split('.').collect();
+            match resolve_chain_target(model, method_opt, standalone_ent.as_ref(), &segs) {
+                Some(ChainTarget::Entity(cur_ent)) => {
+                    for f in model.all_entity_fields(&cur_ent) {
+                        let mut fi = CompletionItem::new(&f.name, CompletionKind::Field);
+                        fi.detail = Some(format!("OGNL field ({})", f.java_type));
+                        items.push(fi);
+                        let mut chars = f.name.chars();
+                        if let Some(first) = chars.next() {
+                            let getter = format!("get{}{}()", first.to_ascii_uppercase(), chars.as_str());
+                            let mut gi = CompletionItem::new(&getter, CompletionKind::Method);
+                            gi.detail = Some(format!("OGNL getter -> {}", f.java_type));
+                            items.push(gi);
+                        }
+                    }
+                    return items;
+                }
+                Some(ChainTarget::LeafType(jty)) => {
+                    let s = simple_name(&jty);
+                    if s == "String" {
+                        for mname in ["trim()", "isEmpty()", "isBlank()", "length()", "equals('')", "startsWith('')"] {
+                            let mut mi = CompletionItem::new(mname, CompletionKind::Method);
+                            mi.detail = Some("String OGNL method".into());
+                            items.push(mi);
+                        }
+                    } else if s.starts_with("List") || s.starts_with("Set") || s.starts_with("Collection") {
+                        for mname in ["size()", "isEmpty()"] {
+                            let mut mi = CompletionItem::new(mname, CompletionKind::Method);
+                            mi.detail = Some("Collection OGNL method".into());
+                            items.push(mi);
+                        }
+                    }
+                    return items;
+                }
+                None => {}
+            }
+        }
+
+        if let Some(method) = method_opt {
+            for p in &method.params {
+                let pname = p.effective_mybatis_name();
+                let mut it = CompletionItem::new(&format!("{pname} != null"), CompletionKind::Snippet);
+                it.detail = Some(format!("OGNL null check ({})", p.java_type));
+                items.push(it);
+                if simple_name(&p.java_type) == "String" {
+                    let mut s2 = CompletionItem::new(
+                        &format!("{pname} != null and {pname} != ''"),
+                        CompletionKind::Snippet,
+                    );
+                    s2.detail = Some("OGNL non-empty String check".into());
+                    items.push(s2);
+                }
+                if let Some(ent) = model.resolve_entity(simple_name(&p.java_type)) {
+                    for f in model.all_entity_fields(&ent) {
+                        let expr = if method.params.len() == 1 && p.param_annotation.is_none() {
+                            format!("{} != null", f.name)
+                        } else {
+                            format!("{pname}.{} != null", f.name)
+                        };
+                        let mut fi = CompletionItem::new(&expr, CompletionKind::Field);
+                        fi.detail = Some(format!("OGNL field check ({})", f.java_type));
+                        items.push(fi);
+                    }
+                }
+            }
+        } else if let Some(ent) = &standalone_ent {
+            for f in model.all_entity_fields(ent) {
+                let expr = if simple_name(&f.java_type) == "String" {
+                    format!("{n} != null and {n} != ''", n = f.name)
+                } else {
+                    format!("{} != null", f.name)
+                };
+                let mut fi = CompletionItem::new(&expr, CompletionKind::Field);
+                fi.detail = Some(format!("parameterType {} OGNL field", ent.simple_name));
+                items.push(fi);
+            }
+        }
+        return items;
+    }
+
+    // 5. Inside <resultMap> property="..." or column="..."
+    if let Some(x) = &xml
+        && let Some(rm) = x.result_maps.iter().find(|r| position_contains(r.full_range, at))
+        && let Some(ent) = model.resolve_entity(&rm.type_name)
+    {
+        if before_caret.contains("property=\"") {
+            for f in model.all_entity_fields(&ent) {
+                let mut it = CompletionItem::new(&f.name, CompletionKind::Field);
+                it.detail = Some(format!("{} -> {}", f.java_type, f.column_name));
+                items.push(it);
+            }
+            return items;
+        }
+        if before_caret.contains("column=\"")
+            && let Some(tbl) = model.resolve_table(&ent.table_name)
+        {
+            for c in &tbl.columns {
+                let mut it = CompletionItem::new(&c.name, CompletionKind::Field);
+                it.detail = Some(format!("{} {}", c.sql_type, c.comment));
+                items.push(it);
+            }
+            return items;
+        }
+    }
+
+    // 5b. SQL table-alias completion (`SELECT u. FROM sys_user u ...`)
+    if let Some(x) = &xml
+        && let Some(st) = x.statements.iter().find(|s| position_contains(s.full_range, at))
+    {
+        let alias_tail = before_caret
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | '=' | '<' | '>'))
+            .last()
+            .unwrap_or("");
+        if let Some((alias, _partial)) = alias_tail.rsplit_once('.')
+            && !alias.is_empty()
+        {
+            let aliases = parse_sql_table_aliases(&st.raw_body);
+            if let Some(tbl_name) = aliases.get(&alias.to_ascii_lowercase())
+                && let Some(tbl) = model.resolve_table(tbl_name)
+            {
+                for col in &tbl.columns {
+                    let mut ci = CompletionItem::new(&col.name, CompletionKind::Field);
+                    ci.detail = Some(format!("{alias}.{} -> {}.{} ({})", col.name, tbl.name, col.name, col.sql_type));
+                    items.push(ci);
+                }
+                return items;
+            }
+        }
+    }
+
+    // 6. General DDL table & column completions inside SQL bodies
+    for tbl in model.all_tables() {
+        let mut ti = CompletionItem::new(&tbl.name, CompletionKind::Struct);
+        ti.detail = Some(format!("Table ({} cols) {}", tbl.columns.len(), tbl.comment));
+        items.push(ti);
+        for col in &tbl.columns {
+            let mut ci = CompletionItem::new(&col.name, CompletionKind::Field);
+            ci.detail = Some(format!("{}.{} ({})", tbl.name, col.name, col.sql_type));
+            items.push(ci);
+        }
+    }
+
+    items
+}
+
+pub fn provide_definition(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> Vec<Location> {
+    model.ensure_lookup();
+    let mut locs = Vec::new();
+    if doc.language == "java" || doc.language == "kotlin" {
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            for method in &mapper.methods {
+                if position_contains(method.name_range, at) {
+                    for xml in model.all_xmls() {
+                        if xml.namespace == mapper.fqn
+                            && let Some(st) = xml.statements.iter().find(|s| s.id == method.name)
+                        {
+                            locs.push(Location {
+                                path: xml.path.clone(),
+                                range: st.id_range,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    } else if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            for stmt in &xml.statements {
+                if position_contains(stmt.id_range, at) {
+                    for mapper in model.all_mappers() {
+                        if mapper.fqn == xml.namespace
+                            && let Some(m) = mapper.methods.iter().find(|mm| mm.name == stmt.id)
+                        {
+                            locs.push(Location {
+                                path: mapper.path.clone(),
+                                range: m.name_range,
+                            });
+                        }
+                    }
+                }
+                for inc in &stmt.includes {
+                    if position_contains(inc.range, at)
+                        && let Some(frag) = xml.sql_fragments.iter().find(|f| f.id == inc.refid)
+                    {
+                        locs.push(Location {
+                            path: xml.path.clone(),
+                            range: frag.id_range,
+                        });
+                    }
+                }
+                if let Some(rm_range) = stmt.result_map_range
+                    && position_contains(rm_range, at)
+                    && let Some(rm_id) = &stmt.result_map
+                    && let Some(rm) = xml.result_maps.iter().find(|r| r.id == *rm_id)
+                {
+                    locs.push(Location {
+                        path: xml.path.clone(),
+                        range: rm.id_range,
+                    });
+                }
+            }
+        }
+    }
+    locs
+}
+
+pub fn provide_line_markers(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<LineMarker> {
+    model.ensure_lookup();
+    let mut markers = Vec::new();
+    let xmls = model.all_xmls();
+    let mappers = model.all_mappers();
+
+    if doc.language == "java" || doc.language == "kotlin" {
+        for mapper in &mappers {
+            if mapper.path != doc.path {
+                continue;
+            }
+            if let Some(xml) = xmls.iter().find(|x| x.namespace == mapper.fqn) {
+                markers.push(LineMarker {
+                    line: mapper.line,
+                    icon: Some("icons/marker_to_xml.svg".into()),
+                    tooltip: format!("Jump to XML mapper {}", xml.path),
+                    target: Some(Location {
+                        path: xml.path.clone(),
+                        range: xml.namespace_range,
+                    }),
+                });
+                for method in &mapper.methods {
+                    if let Some(st) = xml.statements.iter().find(|s| s.id == method.name) {
+                        markers.push(LineMarker {
+                            line: method.line,
+                            icon: Some("icons/marker_to_xml.svg".into()),
+                            tooltip: format!("Jump to <{} id=\"{}\">", st.kind.tag_name(), st.id),
+                            target: Some(Location {
+                                path: xml.path.clone(),
+                                range: st.id_range,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+    } else if doc.language == "xml" {
+        for xml in &xmls {
+            if xml.path != doc.path {
+                continue;
+            }
+            if let Some(mapper) = mappers.iter().find(|m| m.fqn == xml.namespace) {
+                markers.push(LineMarker {
+                    line: xml.namespace_range.start.line,
+                    icon: Some("icons/marker_to_java.svg".into()),
+                    tooltip: format!("Jump to Mapper {}", mapper.simple_name),
+                    target: Some(Location {
+                        path: mapper.path.clone(),
+                        range: mapper.name_range,
+                    }),
+                });
+                for stmt in &xml.statements {
+                    if let Some(method) = mapper.methods.iter().find(|m| m.name == stmt.id) {
+                        markers.push(LineMarker {
+                            line: stmt.line,
+                            icon: Some("icons/marker_to_java.svg".into()),
+                            tooltip: format!("Jump to {}.{}()", mapper.simple_name, method.name),
+                            target: Some(Location {
+                                path: mapper.path.clone(),
+                                range: method.name_range,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    markers
+}
+
+pub fn provide_gutter_actions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+) -> Vec<GutterAction> {
+    model.ensure_lookup();
+    let mut actions = Vec::new();
+    if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            for stmt in &xml.statements {
+                actions.push(GutterAction {
+                    line: stmt.line,
+                    icon: Some("icons/marker_sql.svg".into()),
+                    tooltip: format!("Evaluate dynamic SQL for `{}`", stmt.id),
+                    command: "evaluate-statement-at-caret".into(),
+                    argument: Some(format!("{}#{}", xml.namespace, stmt.id)),
+                });
+            }
+        }
+    }
+    actions
+}
+
+pub fn provide_hover(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> Option<Hover> {
+    model.ensure_lookup();
+    if doc.language == "java" || doc.language == "kotlin" {
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            for method in &mapper.methods {
+                if position_contains(method.name_range, at) {
+                    if let Some(xml) = model.all_xmls().into_iter().find(|x| x.namespace == mapper.fqn)
+                        && let Some(stmt) = xml.statements.iter().find(|s| s.id == method.name)
+                    {
+                        return Some(
+                            Hover::new(format!(
+                                "**MyBatis `<{}>` `{}`**\n\n```xml\n{}\n```",
+                                stmt.kind.tag_name(),
+                                stmt.id,
+                                stmt.raw_body.trim()
+                            ))
+                            .range(method.name_range),
+                        );
+                    }
+                    let entity = mapper
+                        .entity_type
+                        .as_deref()
+                        .and_then(|et| model.resolve_entity(et));
+                    let table = entity
+                        .as_ref()
+                        .and_then(|e| model.resolve_table(&e.table_name));
+                    if let Some(generated) = generate_sql_from_method_name(
+                        &method.name,
+                        entity.as_ref(),
+                        table.as_ref(),
+                        true,
+                    ) {
+                        return Some(
+                            Hover::new(format!(
+                                "**MyBatisCodeHelperPro Method-Name SQL Preview**\n\n```xml\n{}\n```",
+                                generated.xml_statement.trim()
+                            ))
+                            .range(method.name_range),
+                        );
+                    }
+                }
+            }
+        }
+    } else if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            for stmt in &xml.statements {
+                for inc in &stmt.includes {
+                    if position_contains(inc.range, at)
+                        && let Some(frag) = xml.sql_fragments.iter().find(|f| f.id == inc.refid)
+                    {
+                        return Some(
+                            Hover::new(format!(
+                                "**`<sql id=\"{}\">`**\n\n```sql\n{}\n```",
+                                frag.id, frag.body
+                            ))
+                            .range(inc.range),
+                        );
+                    }
+                }
+                for param in &stmt.params {
+                    if position_contains(param.range, at) {
+                        let kind = if param.is_dollar {
+                            "${...} string interpolation (unsafe for user input)"
+                        } else {
+                            "#{...} prepared statement parameter"
+                        };
+                        return Some(
+                            Hover::new(format!(
+                                "**MyBatis Parameter `{}`**\n\n- Binding: `{}`\n- Mode: {kind}",
+                                param.root_name, param.raw
+                            ))
+                            .range(param.range),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn provide_inlay_hints(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    range: Range,
+) -> Vec<InlayHint> {
+    if !host::setting_bool("inlayHintsEnabled").unwrap_or(true) {
+        return Vec::new();
+    }
+    model.ensure_lookup();
+    let mut hints = Vec::new();
+
+    if doc.language == "java" || doc.language == "kotlin" {
+        let xmls = model.all_xmls();
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            let xml_opt = xmls.iter().find(|x| x.namespace == mapper.fqn);
+            for method in &mapper.methods {
+                if method.line < range.start.line || method.line > range.end.line {
+                    continue;
+                }
+                if let Some(xml) = xml_opt
+                    && let Some(st) = xml.statements.iter().find(|s| s.id == method.name)
+                {
+                    hints.push(
+                        InlayHint::new(
+                            method.name_range.end,
+                            format!(" -> XML <{}>", st.kind.tag_name()),
+                        )
+                        .kind(InlayKind::Other)
+                        .padding_left()
+                        .tooltip(&xml.path),
+                    );
+                }
+            }
+        }
+    } else if doc.language == "xml" {
+        let mappers = model.all_mappers();
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            let mapper_opt = mappers.iter().find(|m| m.fqn == xml.namespace);
+            for stmt in &xml.statements {
+                if stmt.line < range.start.line || stmt.line > range.end.line {
+                    continue;
+                }
+                if let Some(mapper) = mapper_opt
+                    && let Some(method) = mapper.methods.iter().find(|m| m.name == stmt.id)
+                {
+                    for param in &stmt.params {
+                        if let Some(mp) = method
+                            .params
+                            .iter()
+                            .find(|p| p.effective_mybatis_name() == param.root_name)
+                        {
+                            hints.push(
+                                InlayHint::new(
+                                    param.range.end,
+                                    format!(": {}", simple_name(&mp.java_type)),
+                                )
+                                .kind(InlayKind::Type)
+                                .padding_left(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hints
+}
+
+pub fn provide_injections(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<Injection> {
+    model.ensure_lookup();
+    let mut out = Vec::new();
+    if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            for stmt in &xml.statements {
+                for r in &stmt.sql_text_ranges {
+                    out.push(Injection {
+                        range: *r,
+                        language: "sql".into(),
+                    });
+                }
+            }
+        }
+    } else if doc.language == "java" || doc.language == "kotlin" {
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            for method in &mapper.methods {
+                if let Some(ann) = &method.sql_annotation {
+                    for r in &ann.sql_literal_ranges {
+                        out.push(Injection {
+                            range: *r,
+                            language: "sql".into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn provide_document_links(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+) -> Vec<DocumentLink> {
+    model.ensure_lookup();
+    let mut links = Vec::new();
+    if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            if let Some(mapper) = model.all_mappers().into_iter().find(|m| m.fqn == xml.namespace) {
+                links.push(DocumentLink {
+                    range: xml.namespace_range,
+                    target: mapper.path,
+                });
+            }
+        }
+        if doc.text.contains("<configuration") {
+            let idx = LineIndex::new(&doc.text);
+            let xmls = model.all_xmls();
+            let entities = model.all_entities();
+            // Link <mapper resource="mapper/UserMapper.xml"/> and <typeAlias ... type="..."/>
+            let mut pos = 0usize;
+            while let Some(rel) = doc.text[pos..].find("resource=\"") {
+                let val_start = pos + rel + "resource=\"".len();
+                if let Some(end_rel) = doc.text[val_start..].find('"') {
+                    let res = &doc.text[val_start..val_start + end_rel];
+                    if let Some(target_xml) = xmls
+                        .iter()
+                        .find(|x| x.path.ends_with(res) || x.path.ends_with(&format!("/{res}")))
+                    {
+                        links.push(DocumentLink {
+                            range: idx.range(&doc.text, val_start, val_start + end_rel),
+                            target: target_xml.path.clone(),
+                        });
+                    }
+                    pos = val_start + end_rel + 1;
+                } else {
+                    break;
+                }
+            }
+            pos = 0;
+            while let Some(rel) = doc.text[pos..].find("type=\"") {
+                let val_start = pos + rel + "type=\"".len();
+                if let Some(end_rel) = doc.text[val_start..].find('"') {
+                    let ty = &doc.text[val_start..val_start + end_rel];
+                    if let Some(ent) = entities
+                        .iter()
+                        .find(|e| e.fqn == ty || e.simple_name == ty)
+                    {
+                        links.push(DocumentLink {
+                            range: idx.range(&doc.text, val_start, val_start + end_rel),
+                            target: ent.path.clone(),
+                        });
+                    }
+                    pos = val_start + end_rel + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    links
+}
+
+pub fn provide_code_actions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    selection: Range,
+) -> Vec<CodeAction> {
+    model.ensure_lookup();
+    let mut actions = Vec::new();
+
+    if doc.language == "java" || doc.language == "kotlin" {
+        let is_kt = doc.language == "kotlin";
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            let xml_opt = model
+                .all_xmls()
+                .into_iter()
+                .find(|x| x.namespace == mapper.fqn);
+
+            for method in &mapper.methods {
+                if !position_contains(method.full_range, selection.start)
+                    && method.line != selection.start.line
+                {
+                    continue;
+                }
+
+                // 1. Add @Param annotations
+                if method.params.iter().any(|p| p.param_annotation.is_none())
+                    && let Some(edits) = add_param_annotations_edit(&doc.text, method, is_kt)
+                {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Add @Param annotations to `{}`", method.name),
+                        kind: Some("quickfix".into()),
+                        preferred: false,
+                        edits: vec![(doc.path.clone(), edits)],
+                        data: None,
+                    });
+                }
+
+                // 2. Generate XML statement into matching XML file
+                if method.sql_annotation.is_none()
+                    && let Some(xml) = &xml_opt
+                    && !xml.statements.iter().any(|s| s.id == method.name)
+                {
+                    let entity = mapper
+                        .entity_type
+                        .as_deref()
+                        .and_then(|et| model.resolve_entity(et));
+                    let table = entity
+                        .as_ref()
+                        .and_then(|e| model.resolve_table(&e.table_name));
+                    let stmt_xml = generate_sql_from_method_name(
+                        &method.name,
+                        entity.as_ref(),
+                        table.as_ref(),
+                        true,
+                    )
+                    .map(|g| g.xml_statement)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "    <select id=\"{}\" resultMap=\"BaseResultMap\">\n        SELECT * FROM table_name\n    </select>",
+                            method.name
+                        )
+                    });
+                    if let Some(xml_text) = read_doc_text(model, &xml.path)
+                        && let Some(edit) = insert_xml_statement_edit(&xml_text, xml, &stmt_xml)
+                    {
+                        actions.push(CodeAction {
+                            title: format!(
+                                "MyBatis: Generate XML statement for `{}`",
+                                method.name
+                            ),
+                            kind: Some("quickfix".into()),
+                            preferred: true,
+                            edits: vec![(xml.path.clone(), vec![edit])],
+                            data: None,
+                        });
+                    }
+                }
+
+                // 3. Convert @Select/@Insert/@Update/@Delete annotation to XML
+                if let Some(xml) = &xml_opt
+                    && let Some((java_edit, stmt_xml)) = annotation_to_xml_edit(&doc.text, method)
+                    && let Some(xml_text) = read_doc_text(model, &xml.path)
+                    && let Some(xml_edit) = insert_xml_statement_edit(&xml_text, xml, &stmt_xml)
+                {
+                    actions.push(CodeAction {
+                        title: format!(
+                            "MyBatis: Move @{} SQL of `{}` to XML",
+                            method.sql_annotation.as_ref().unwrap().kind.tag_name(),
+                            method.name
+                        ),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![
+                            (doc.path.clone(), vec![java_edit]),
+                            (xml.path.clone(), vec![xml_edit]),
+                        ],
+                        data: None,
+                    });
+                }
+            }
+
+            // 3b. Batch add @Param annotations to ALL methods in this Mapper missing them
+            let mut all_mapper_param_edits = Vec::new();
+            for m in &mapper.methods {
+                if m.params.len() > 1
+                    && m.params.iter().any(|p| p.param_annotation.is_none())
+                    && let Some(ed) = add_param_annotations_edit(&doc.text, m, is_kt)
+                {
+                    all_mapper_param_edits.extend(ed);
+                }
+            }
+            if !all_mapper_param_edits.is_empty() {
+                actions.push(CodeAction {
+                    title: format!("MyBatis: Batch add @Param to all methods in `{}`", mapper.simple_name),
+                    kind: Some("quickfix".into()),
+                    preferred: false,
+                    edits: vec![(doc.path.clone(), all_mapper_param_edits)],
+                    data: None,
+                });
+            }
+        }
+    } else if doc.language == "xml" {
+        for xml in model.all_xmls() {
+            if xml.path != doc.path {
+                continue;
+            }
+            let mapper_opt = model
+                .all_mappers()
+                .into_iter()
+                .find(|m| m.fqn == xml.namespace);
+
+            for stmt in &xml.statements {
+                if !position_contains(stmt.full_range, selection.start) {
+                    continue;
+                }
+
+                // 4. Create missing Mapper method for XML statement
+                if let Some(mapper) = &mapper_opt
+                    && !mapper.methods.iter().any(|m| m.name == stmt.id)
+                    && let Some(m_text) = read_doc_text(model, &mapper.path)
+                {
+                    let ret = stmt
+                        .result_type
+                        .as_deref()
+                        .map(simple_name)
+                        .unwrap_or("Object");
+                    let sig = if mapper.language == "kotlin" {
+                        format!("fun {}(): List<{ret}>", stmt.id)
+                    } else {
+                        format!("List<{ret}> {}();", stmt.id)
+                    };
+                    let edit = insert_mapper_method_edit(&m_text, mapper, &sig);
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Add method `{}` to {}", stmt.id, mapper.simple_name),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(mapper.path.clone(), vec![edit])],
+                        data: None,
+                    });
+                }
+
+                // 5. Fix ${...} -> #{...}
+                for param in &stmt.params {
+                    if param.is_dollar && position_contains(param.range, selection.start) {
+                        let fixed = format!("#{}", &param.raw[1..]);
+                        actions.push(CodeAction {
+                            title: format!("MyBatis: Replace `{}` with safe `{fixed}`", param.raw),
+                            kind: Some("quickfix".into()),
+                            preferred: true,
+                            edits: vec![(
+                                doc.path.clone(),
+                                vec![TextEdit {
+                                    range: param.range,
+                                    text: fixed,
+                                }],
+                            )],
+                            data: None,
+                        });
+                    }
+                }
+
+                // 6. Fix OGNL single-char pitfall `'1'` -> `'1'.toString()`
+                for ognl in &stmt.ognl_exprs {
+                    if position_contains(ognl.range, selection.start)
+                        && crate::dynamic_sql::contains_single_char_comparison(&ognl.expr)
+                    {
+                        let fixed = fix_single_char_ognl(&ognl.expr);
+                        actions.push(CodeAction {
+                            title: "MyBatis: Fix OGNL single-char comparison (`'x'` -> `'x'.toString()`)".into(),
+                            kind: Some("quickfix".into()),
+                            preferred: true,
+                            edits: vec![(
+                                doc.path.clone(),
+                                vec![TextEdit {
+                                    range: ognl.range,
+                                    text: fixed,
+                                }],
+                            )],
+                            data: None,
+                        });
+                    }
+                }
+
+                // 7. Delete unused XML statement
+                if let Some(mapper) = &mapper_opt
+                    && !mapper.methods.iter().any(|m| m.name == stmt.id)
+                {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Remove unused XML statement `{}`", stmt.id),
+                        kind: Some("quickfix".into()),
+                        preferred: false,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: stmt.full_range,
+                                text: String::new(),
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+
+                // 7b. XML statement -> Java/Kotlin @Select/@Insert/@Update/@Delete annotation
+                if let Some(mapper) = &mapper_opt
+                    && let Some(method) = mapper.methods.iter().find(|m| m.name == stmt.id)
+                    && method.sql_annotation.is_none()
+                    && let Some(clean_sql) = xml_to_annotation_sql(stmt)
+                    && let Some(m_text) = read_doc_text(model, &mapper.path)
+                    && let Some(ann_edit) = insert_sql_annotation_edit(
+                        &m_text,
+                        method,
+                        stmt.kind,
+                        &clean_sql,
+                        mapper.language == "kotlin",
+                    )
+                {
+                    let ann_name = match stmt.kind {
+                        StatementKind::Select => "@Select",
+                        StatementKind::Insert => "@Insert",
+                        StatementKind::Update => "@Update",
+                        StatementKind::Delete => "@Delete",
+                    };
+                    actions.push(CodeAction {
+                        title: format!(
+                            "MyBatis: Move `{}` to {ann_name} annotation in {}",
+                            stmt.id, mapper.simple_name
+                        ),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![
+                            (
+                                doc.path.clone(),
+                                vec![TextEdit {
+                                    range: stmt.full_range,
+                                    text: String::new(),
+                                }],
+                            ),
+                            (mapper.path.clone(), vec![ann_edit]),
+                        ],
+                        data: None,
+                    });
+                }
+
+                // 7c. Wrap unescaped < / <= comparison operators with <![CDATA[...]]>
+                let cdata_edits = wrap_cdata_comparison_edits(&doc.text, stmt);
+                if !cdata_edits.is_empty() {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Wrap comparison `<` with `<![CDATA[...]]>` in `{}`", stmt.id),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(doc.path.clone(), cdata_edits)],
+                        data: None,
+                    });
+                }
+
+                // 7d. Generate dynamic <where>/<set> <if test> clauses for entity fields
+                if matches!(stmt.kind, StatementKind::Select | StatementKind::Update)
+                    && let Some(ent) = stmt
+                        .parameter_type
+                        .as_deref()
+                        .or_else(|| stmt.result_type.as_deref())
+                        .and_then(|t| model.resolve_entity(simple_name(t)))
+                        .or_else(|| {
+                            mapper_opt
+                                .as_ref()
+                                .and_then(|m| m.entity_type.as_deref())
+                                .and_then(|et| model.resolve_entity(simple_name(et)))
+                        })
+                {
+                    let fields = model.all_entity_fields(&ent);
+                    if !fields.is_empty() {
+                        let snippet = build_dynamic_if_clause_snippet(stmt.kind, &fields);
+                        if !snippet.is_empty() {
+                            let label = if stmt.kind == StatementKind::Update {
+                                "<set> <if test>"
+                            } else {
+                                "<where> <if test>"
+                            };
+                            actions.push(CodeAction {
+                                title: format!("MyBatis: Generate dynamic {label} clauses in `{}`", stmt.id),
+                                kind: Some("refactor".into()),
+                                preferred: false,
+                                edits: vec![(
+                                    doc.path.clone(),
+                                    vec![TextEdit {
+                                        range: Range::new(stmt.body_range.end, stmt.body_range.end),
+                                        text: snippet,
+                                    }],
+                                )],
+                                data: None,
+                            });
+                        }
+                    }
+                }
+
+                // 7e. Extract selected SQL text inside statement to `<sql id="..."/>`
+                if selection.start != selection.end
+                    && position_contains(stmt.body_range, selection.start)
+                    && position_contains(stmt.body_range, selection.end)
+                {
+                    let idx = LineIndex::new(&doc.text);
+                    if let (Some(s_off), Some(e_off)) = (
+                        idx.offset(&doc.text, selection.start),
+                        idx.offset(&doc.text, selection.end),
+                    ) && e_off > s_off
+                    {
+                        let selected = doc.text[s_off..e_off].trim();
+                        if !selected.is_empty() && !selected.contains("<sql") {
+                            let frag_id = format!("{}_fragment", stmt.id);
+                            let frag_xml = format!(
+                                "    <sql id=\"{frag_id}\">\n        {selected}\n    </sql>"
+                            );
+                            if let Some(insert_edit) = insert_xml_statement_edit(&doc.text, &xml, &frag_xml) {
+                                actions.push(CodeAction {
+                                    title: format!("MyBatis: Extract selection to `<sql id=\"{frag_id}\">`"),
+                                    kind: Some("refactor".into()),
+                                    preferred: false,
+                                    edits: vec![(
+                                        doc.path.clone(),
+                                        vec![
+                                            TextEdit {
+                                                range: selection,
+                                                text: format!("<include refid=\"{frag_id}\"/>"),
+                                            },
+                                            insert_edit,
+                                        ],
+                                    )],
+                                    data: None,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 7f. Inline `<include refid="..."/>` at caret
+                for inc in &stmt.includes {
+                    if position_contains(inc.range, selection.start) {
+                        let frag_body = if let Some((ins, iid)) = inc.refid.rsplit_once('.') {
+                            model
+                                .all_xmls()
+                                .into_iter()
+                                .find(|x| x.namespace == ins)
+                                .and_then(|x| {
+                                    x.sql_fragments
+                                        .into_iter()
+                                        .find(|f| f.id == iid)
+                                        .map(|f| f.body)
+                                })
+                        } else {
+                            xml.sql_fragments
+                                .iter()
+                                .find(|f| f.id == inc.refid)
+                                .map(|f| f.body.clone())
+                        };
+                        if let Some(body) = frag_body {
+                            let idx = LineIndex::new(&doc.text);
+                            if let Some(ref_off) = idx.offset(&doc.text, inc.range.start)
+                                && let Some(tag_start) = doc.text[..ref_off].rfind("<include")
+                                && let Some(tag_end_rel) = doc.text[tag_start..].find('>')
+                            {
+                                let tag_end = tag_start + tag_end_rel + 1;
+                                actions.push(CodeAction {
+                                    title: format!("MyBatis: Inline `<include refid=\"{}\"/>`", inc.refid),
+                                    kind: Some("refactor".into()),
+                                    preferred: false,
+                                    edits: vec![(
+                                        doc.path.clone(),
+                                        vec![TextEdit {
+                                            range: idx.range(&doc.text, tag_start, tag_end),
+                                            text: body,
+                                        }],
+                                    )],
+                                    data: None,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 7g. Expand `SELECT *` / `SELECT alias.*` to explicit columns or `<include refid="Base_Column_List"/>`
+                if stmt.kind == StatementKind::Select
+                    && let Some(star_edit) = expand_select_star_edit(model, &xml, &doc.text, stmt)
+                {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Expand `SELECT *` columns in `{}`", stmt.id),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![(doc.path.clone(), vec![star_edit])],
+                        data: None,
+                    });
+                }
+
+                // 7h. Generate `<resultMap>` from `<select>` SQL statement at caret
+                if stmt.kind == StatementKind::Select && stmt.result_map.is_none() {
+                    let vo_name = format!("{}ResultMapVO", stmt.id);
+                    let tables = model.all_tables();
+                    let arts = sql_to_mybatis(&stmt.raw_body, "com.example", &vo_name, &tables);
+                    if let Some(xml_art) = arts.iter().find(|a| a.kind == "xml")
+                        && let Some(rm_end) = xml_art.content.find("</resultMap>")
+                    {
+                        let rm_block = xml_art.content[..rm_end + "</resultMap>".len()].trim_end();
+                        if let Some(insert_edit) = insert_xml_statement_edit(&doc.text, &xml, rm_block) {
+                            actions.push(CodeAction {
+                                title: format!("MyBatis: Generate `<resultMap>` from `{}` SQL", stmt.id),
+                                kind: Some("refactor".into()),
+                                preferred: false,
+                                edits: vec![(doc.path.clone(), vec![insert_edit])],
+                                data: None,
+                            });
+                        }
+                    }
+                }
+
+                // 7i. Sync missing `#{param}` from XML back to Java/Kotlin Mapper method signature
+                if let Some(mapper) = &mapper_opt
+                    && let Some(method) = mapper.methods.iter().find(|m| m.name == stmt.id)
+                    && let Some(m_text) = read_doc_text(model, &mapper.path)
+                {
+                    let mut missing_params = Vec::new();
+                    for pr in &stmt.params {
+                        if pr.root_name.is_empty()
+                            || pr.in_foreach_vars.contains(&pr.root_name)
+                            || pr.in_bind_vars.contains(&pr.root_name)
+                            || pr.root_name == "_parameter"
+                            || missing_params.contains(&pr.root_name)
+                        {
+                            continue;
+                        }
+                        let exists_in_method = method
+                            .params
+                            .iter()
+                            .any(|p| p.effective_mybatis_name() == pr.root_name);
+                        let single_pojo_has_field = method.params.len() == 1
+                            && method.params[0].param_annotation.is_none()
+                            && model
+                                .resolve_entity(simple_name(&method.params[0].java_type))
+                                .is_some_and(|e| {
+                                    model.all_entity_fields(&e).iter().any(|f| f.name == pr.root_name)
+                                });
+                        if !exists_in_method && !single_pojo_has_field {
+                            missing_params.push(pr.root_name.clone());
+                        }
+                    }
+                    if !missing_params.is_empty()
+                        && let Some(sync_edit) = sync_params_to_mapper_method_edit(
+                            &m_text,
+                            method,
+                            &missing_params,
+                            mapper.language == "kotlin",
+                        )
+                    {
+                        actions.push(CodeAction {
+                            title: format!(
+                                "MyBatis: Add missing parameter(s) ({}) to `{}`",
+                                missing_params.join(", "),
+                                mapper.simple_name
+                            ),
+                            kind: Some("quickfix".into()),
+                            preferred: false,
+                            edits: vec![(mapper.path.clone(), vec![sync_edit])],
+                            data: None,
+                        });
+                    }
+                }
+
+                // 7j. Quick-fix MB019: Add missing `collection` / `item` on <foreach>
+                if let Some((tag_range, replacement_tag)) =
+                    foreach_attr_quickfix(&doc.text, stmt, selection.start)
+                {
+                    actions.push(CodeAction {
+                        title: "MyBatis: Add missing collection/item attributes to <foreach>".into(),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: tag_range,
+                                text: replacement_tag,
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+
+                // 7k. Quick-fix MB020: Convert raw `WHERE <if>` / `WHERE AND` into <where>...</where>
+                if let Some((where_range, replacement)) =
+                    raw_where_to_tag_quickfix(&doc.text, stmt, selection.start)
+                {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Wrap dynamic conditions with <where> in `{}`", stmt.id),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: where_range,
+                                text: replacement,
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+
+                // 7l. Quick-fix MB021: Add missing resultMap/resultType on <select>
+                if stmt.kind == StatementKind::Select
+                    && stmt.result_map.is_none()
+                    && stmt.result_type.is_none()
+                    && let Some(insert_edit) = select_missing_result_quickfix(
+                        model,
+                        &xml,
+                        mapper_opt.as_ref(),
+                        &doc.text,
+                        stmt,
+                    )
+                {
+                    actions.push(CodeAction {
+                        title: format!("MyBatis: Add resultMap/resultType to `{}`", stmt.id),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        edits: vec![(doc.path.clone(), vec![insert_edit])],
+                        data: None,
+                    });
+                }
+            }
+
+            // 8. Add unmapped DDL columns to resultMap
+            for rm in &xml.result_maps {
+                if position_contains(rm.full_range, selection.start)
+                    && let Some(entity) = model.resolve_entity(&rm.type_name)
+                    && let Some(tbl) = model.resolve_table(&entity.table_name)
+                {
+                    let existing_cols: std::collections::BTreeSet<String> = rm
+                        .entries
+                        .iter()
+                        .chain(&rm.constructor_args)
+                        .chain(&rm.discriminator_cases)
+                        .map(|e| {
+                            format!(
+                                "{}{}",
+                                e.column_prefix.as_deref().unwrap_or(""),
+                                e.column
+                            )
+                            .to_ascii_lowercase()
+                        })
+                        .collect();
+                    let mut missing_xml = String::new();
+                    for col in &tbl.columns {
+                        if !existing_cols.contains(&col.name.to_ascii_lowercase()) {
+                            let tag = if col.is_pk { "id" } else { "result" };
+                            missing_xml.push_str(&format!(
+                                "        <{tag} column=\"{}\" property=\"{}\"/>\n",
+                                col.name,
+                                snake_to_camel(&col.name)
+                            ));
+                        }
+                    }
+                    if !missing_xml.is_empty()
+                        && let Some(edit) = insert_result_map_entries_edit(&doc.text, rm, &missing_xml)
+                    {
+                        actions.push(CodeAction {
+                            title: format!("MyBatis: Add unmapped table `{}` columns to resultMap `{}`", tbl.name, rm.id),
+                            kind: Some("quickfix".into()),
+                            preferred: true,
+                            edits: vec![(doc.path.clone(), vec![edit])],
+                            data: None,
+                        });
+                    }
+                }
+            }
+
+            // 9. Generate missing BaseResultMap & Base_Column_List
+            let has_base_rm = xml.result_maps.iter().any(|r| r.id == "BaseResultMap");
+            let has_base_cols = xml.sql_fragments.iter().any(|f| f.id == "Base_Column_List");
+            if (!has_base_rm || !has_base_cols)
+                && let Some(entity) = mapper_opt
+                    .as_ref()
+                    .and_then(|m| m.entity_type.as_deref())
+                    .and_then(|et| model.resolve_entity(simple_name(et)))
+            {
+                let fields = model.all_entity_fields(&entity);
+                if !fields.is_empty() {
+                    let mut block = String::new();
+                    if !has_base_rm {
+                        block.push_str(&format!(
+                            "    <resultMap id=\"BaseResultMap\" type=\"{}\">\n",
+                            entity.fqn
+                        ));
+                        for f in fields.iter().filter(|f| f.exist) {
+                            let tag = if f.is_pk { "id" } else { "result" };
+                            block.push_str(&format!(
+                                "        <{tag} column=\"{}\" property=\"{}\"/>\n",
+                                f.column_name, f.name
+                            ));
+                        }
+                        block.push_str("    </resultMap>\n");
+                    }
+                    if !has_base_cols {
+                        if !block.is_empty() {
+                            block.push('\n');
+                        }
+                        let cols: Vec<&str> = fields
+                            .iter()
+                            .filter(|f| f.exist)
+                            .map(|f| f.column_name.as_str())
+                            .collect();
+                        block.push_str(&format!(
+                            "    <sql id=\"Base_Column_List\">\n        {}\n    </sql>",
+                            cols.join(", ")
+                        ));
+                    }
+                    if let Some(edit) = insert_xml_statement_edit(&doc.text, &xml, &block) {
+                        actions.push(CodeAction {
+                            title: format!(
+                                "MyBatis: Generate missing BaseResultMap / Base_Column_List for `{}`",
+                                entity.simple_name
+                            ),
+                            kind: Some("quickfix".into()),
+                            preferred: false,
+                            edits: vec![(doc.path.clone(), vec![edit])],
+                            data: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = inspect_project;
+    actions
+}
+
+pub fn provide_file_actions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    selection: Range,
+) -> Vec<FileAction> {
+    model.ensure_lookup();
+    let mut actions = Vec::new();
+    if doc.language == "java" || doc.language == "kotlin" {
+        let is_kt = doc.language == "kotlin";
+        let idx = LineIndex::new(&doc.text);
+        let line_text = doc
+            .text
+            .lines()
+            .nth(selection.start.line as usize)
+            .unwrap_or("");
+        for mapper in model.all_mappers() {
+            if mapper.path != doc.path {
+                continue;
+            }
+            let linked_xml = model
+                .all_xmls()
+                .into_iter()
+                .find(|x| x.namespace == mapper.fqn);
+            let entity = mapper
+                .entity_type
+                .as_deref()
+                .and_then(|et| model.resolve_entity(et));
+            let table = entity
+                .as_ref()
+                .and_then(|e| model.resolve_table(&e.table_name))
+                .or_else(|| model.all_tables().into_iter().next());
+
+            // A1. Atomic `<stem>.sql` end-to-end FileAction (method signature + XML statement in one step)
+            if let Some(dot_sql_end) = line_text.find(".sql") {
+                let stem_slice = &line_text[..dot_sql_end];
+                let stem = stem_slice
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !stem.is_empty()
+                    && let Some(out) = generate_sql_from_method_name(
+                        stem,
+                        entity.as_ref(),
+                        table.as_ref(),
+                        true,
+                    )
+                {
+                    let line_start = idx
+                        .offset(&doc.text, Position::new(selection.start.line, 0))
+                        .unwrap_or(0);
+                    let token_start = line_start + dot_sql_end - stem.len();
+                    let token_end = line_start + dot_sql_end + ".sql".len();
+                    let sig = if is_kt {
+                        out.kotlin_signature.clone()
+                    } else {
+                        out.java_signature.clone()
+                    };
+                    let mut edits = vec![(
+                        doc.path.clone(),
+                        vec![TextEdit {
+                            range: idx.range(&doc.text, token_start, token_end),
+                            text: sig,
+                        }],
+                    )];
+                    let mut operations = Vec::new();
+                    let mut open_path = None;
+                    if let Some(xml) = &linked_xml {
+                        if let Some(xml_text) = read_doc_text(model, &xml.path)
+                            && let Some(xml_edit) =
+                                insert_xml_statement_edit(&xml_text, xml, &out.xml_statement)
+                        {
+                            edits.push((xml.path.clone(), vec![xml_edit]));
+                        }
+                    } else {
+                        let target_xml = default_xml_path_for_mapper(&doc.path, &mapper.simple_name);
+                        let xml_body = format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"http://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n<mapper namespace=\"{}\">\n\n{}\n\n</mapper>\n",
+                            mapper.fqn, out.xml_statement
+                        );
+                        operations.push(FileOperation::Create {
+                            path: target_xml.clone(),
+                            text: xml_body,
+                            overwrite: false,
+                        });
+                        open_path = Some(target_xml);
+                    }
+                    actions.push(FileAction {
+                        title: format!(
+                            "MyBatis: Expand `{stem}.sql` -> method + XML statement `{}`",
+                            out.method_name
+                        ),
+                        kind: Some("quickfix".into()),
+                        preferred: true,
+                        operations,
+                        edits,
+                        open: open_path,
+                        data: None,
+                    });
+                }
+            }
+
+            // A2. Create XML mapper if missing
+            if linked_xml.is_none() {
+                let target_xml_path = default_xml_path_for_mapper(&doc.path, &mapper.simple_name);
+                let resolved_table = table.clone().unwrap_or_else(|| DdlTable {
+                    name: camel_name_from_mapper(&mapper.simple_name),
+                    schema: None,
+                    dialect: SqlDialect::MySql,
+                    comment: String::new(),
+                    source: "inferred".into(),
+                    path: None,
+                    columns: Vec::new(),
+                    primary_keys: Vec::new(),
+                    foreign_keys: Vec::new(),
+                });
+                let cfg = CrudGenConfig {
+                    package_name: mapper
+                        .package
+                        .trim_end_matches(".mapper")
+                        .to_owned(),
+                    ..CrudGenConfig::default()
+                };
+                let entity_name = entity
+                    .as_ref()
+                    .map(|e| e.simple_name.clone())
+                    .unwrap_or_else(|| mapper.simple_name.trim_end_matches("Mapper").to_owned());
+                let xml_content = render_mapper_xml(&resolved_table, &entity_name, &cfg);
+                actions.push(FileAction {
+                    title: format!("MyBatis: Create XML mapper for `{}`", mapper.simple_name),
+                    kind: Some("quickfix".into()),
+                    preferred: true,
+                    operations: vec![FileOperation::Create {
+                        path: target_xml_path.clone(),
+                        text: xml_content,
+                        overwrite: false,
+                    }],
+                    edits: Vec::new(),
+                    open: Some(target_xml_path),
+                    data: None,
+                });
+            }
+
+            // A3. One-click Generate MyBatis TestCase (+ shared mybatisTestConfiguration.xml)
+            let method_opt = mapper
+                .methods
+                .iter()
+                .find(|m| position_contains(m.full_range, selection.start) || m.line == selection.start.line);
+            let test_code = generate_mapper_testcase(&mapper, method_opt, true);
+            let test_path = default_test_path_for_mapper(&doc.path, &mapper.simple_name, is_kt);
+            let shared_cfg_path = default_test_config_path_for_doc(&doc.path);
+            let existing_shared = read_doc_text(model, &shared_cfg_path);
+            let xml_res = linked_xml.as_ref().map(|x| {
+                x.path
+                    .split("src/main/resources/")
+                    .nth(1)
+                    .unwrap_or(&x.path)
+                    .to_owned()
+            });
+            let shared_xml = generate_or_merge_shared_test_config(
+                existing_shared.as_deref(),
+                &mapper.fqn,
+                xml_res.as_deref(),
+                &model.merged_config,
+            );
+            let title = if let Some(m) = method_opt {
+                format!("MyBatis: Generate TestCase for `{}.{}`", mapper.simple_name, m.name)
+            } else {
+                format!("MyBatis: Generate TestCase for `{}`", mapper.simple_name)
+            };
+            actions.push(FileAction {
+                title,
+                kind: Some("refactor".into()),
+                preferred: false,
+                operations: vec![
+                    FileOperation::Create {
+                        path: test_path.clone(),
+                        text: test_code,
+                        overwrite: false,
+                    },
+                    FileOperation::Create {
+                        path: shared_cfg_path,
+                        text: shared_xml,
+                        overwrite: true,
+                    },
+                ],
+                edits: Vec::new(),
+                open: Some(test_path),
+                data: None,
+            });
+        }
+
+        // A4. On Java/Kotlin Entity class -> One-click Generate Mapper + XML + DDL
+        for entity in model.all_entities() {
+            if entity.path != doc.path {
+                continue;
+            }
+            let has_mapper = model.all_mappers().into_iter().any(|m| {
+                m.entity_type
+                    .as_deref()
+                    .is_some_and(|et| simple_name(et) == entity.simple_name)
+                    || m.simple_name == format!("{}Mapper", entity.simple_name)
+            });
+            if !has_mapper
+                && let Some(tbl) = model.resolve_table(&entity.table_name)
+            {
+                let base_pkg = entity
+                    .package
+                    .strip_suffix(".entity")
+                    .or_else(|| entity.package.strip_suffix(".domain"))
+                    .or_else(|| entity.package.strip_suffix(".model"))
+                    .unwrap_or(&entity.package)
+                    .to_owned();
+                let cfg = CrudGenConfig {
+                    package_name: if base_pkg.is_empty() {
+                        "com.example".into()
+                    } else {
+                        base_pkg
+                    },
+                    kotlin: is_kt,
+                    generate_controller: false,
+                    generate_service: false,
+                    ..CrudGenConfig::default()
+                };
+                let artifacts = generate_crud(&tbl, &cfg);
+                let ddl = entity_to_ddl(&entity, SqlDialect::MySql);
+                let base_root = doc
+                    .path
+                    .split("/src/")
+                    .next()
+                    .filter(|s| !s.is_empty() && *s != doc.path)
+                    .unwrap_or("");
+                let prefix_root = if base_root.is_empty() {
+                    String::new()
+                } else {
+                    format!("{base_root}/")
+                };
+                let mut ops = Vec::new();
+                let mut open_mapper = None;
+                for art in artifacts {
+                    if matches!(art.kind.as_str(), "mapper" | "xml") {
+                        let full = format!("{prefix_root}{}", art.path);
+                        if art.kind == "mapper" {
+                            open_mapper = Some(full.clone());
+                        }
+                        ops.push(FileOperation::Create {
+                            path: full,
+                            text: art.content,
+                            overwrite: false,
+                        });
+                    }
+                }
+                ops.push(FileOperation::Create {
+                    path: format!("{prefix_root}src/main/resources/ddl/{}.sql", entity.table_name),
+                    text: ddl,
+                    overwrite: false,
+                });
+                if !ops.is_empty() {
+                    actions.push(FileAction {
+                        title: format!(
+                            "MyBatis: Generate Mapper + XML + DDL for `{}`",
+                            entity.simple_name
+                        ),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        operations: ops,
+                        edits: Vec::new(),
+                        open: open_mapper,
+                        data: None,
+                    });
+                }
+            }
+        }
+    } else if doc.language == "xml" {
+        let diags = inspect_project(model, Some(&doc.path));
+        if diags.iter().any(|d| d.code == "MB016") {
+            actions.push(FileAction {
+                title: "MyBatis: Delete unused XML mapper file".into(),
+                kind: Some("quickfix".into()),
+                preferred: false,
+                operations: vec![FileOperation::Delete {
+                    path: doc.path.clone(),
+                }],
+                edits: Vec::new(),
+                open: None,
+                data: None,
+            });
+        }
+    }
+    let _ = merge_incremental_xml;
+    actions
+}
+
+/// Parses `FROM <table> [AS] <alias>` and `JOIN <table> [AS] <alias>` clauses in SQL,
+/// returning `lowercase_alias -> table_name`.
+pub fn parse_sql_table_aliases(sql: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let tokens: Vec<&str> = sql
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | ';'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if (tokens[i].eq_ignore_ascii_case("FROM") || tokens[i].eq_ignore_ascii_case("JOIN"))
+            && i + 1 < tokens.len()
+        {
+            let raw_tbl = tokens[i + 1].trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'));
+            let tbl = raw_tbl.rsplit('.').next().unwrap_or(raw_tbl);
+            if !tbl.is_empty() && !is_sql_clause_keyword(tbl) {
+                map.entry(tbl.to_ascii_lowercase())
+                    .or_insert_with(|| tbl.to_owned());
+                let mut next = i + 2;
+                if next < tokens.len() && tokens[next].eq_ignore_ascii_case("AS") {
+                    next += 1;
+                }
+                if next < tokens.len() {
+                    let alias = tokens[next].trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'));
+                    if !alias.is_empty()
+                        && !is_sql_clause_keyword(alias)
+                        && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        map.insert(alias.to_ascii_lowercase(), tbl.to_owned());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    map
+}
+
+fn is_sql_clause_keyword(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "ON"
+            | "SET"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "CROSS"
+            | "FULL"
+            | "JOIN"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "AND"
+            | "OR"
+            | "AS"
+            | "VALUES"
+            | "INTO"
+    )
+}
+
+enum ChainTarget {
+    Entity(EntityClass),
+    LeafType(String),
+}
+
+fn resolve_chain_target(
+    model: &mut MyBatisProjectModel,
+    method_opt: Option<&crate::model::MapperMethod>,
+    standalone_ent: Option<&EntityClass>,
+    segs: &[&str],
+) -> Option<ChainTarget> {
+    if segs.is_empty() {
+        return None;
+    }
+    let clean_root = segs[0].split('[').next().unwrap_or(segs[0]).trim();
+    let root_name = normalize_ognl_segment(clean_root);
+    let mut cur_target: Option<ChainTarget> = None;
+    let mut rest_idx = 1usize;
+
+    if let Some(method) = method_opt {
+        if let Some(p) = method
+            .params
+            .iter()
+            .find(|p| p.effective_mybatis_name() == root_name)
+        {
+            cur_target = Some(
+                model
+                    .resolve_entity(unwrap_coll_simple(&p.java_type))
+                    .map(ChainTarget::Entity)
+                    .unwrap_or_else(|| ChainTarget::LeafType(p.java_type.clone())),
+            );
+        } else if method.params.len() == 1
+            && method.params[0].param_annotation.is_none()
+            && let Some(ent) = model.resolve_entity(unwrap_coll_simple(&method.params[0].java_type))
+        {
+            cur_target = Some(ChainTarget::Entity(ent));
+            rest_idx = 0;
+        }
+    } else if let Some(ent) = standalone_ent {
+        cur_target = Some(ChainTarget::Entity(ent.clone()));
+        rest_idx = 0;
+    }
+
+    for raw_seg in &segs[rest_idx..] {
+        let stripped = raw_seg.split('[').next().unwrap_or(raw_seg).trim();
+        let seg = normalize_ognl_segment(stripped);
+        let Some(ChainTarget::Entity(cur_ent)) = cur_target else {
+            return cur_target;
+        };
+        let fields = model.all_entity_fields(&cur_ent);
+        let f = fields.into_iter().find(|f| f.name == seg)?;
+        let unwrapped_ty = unwrap_coll_simple(&f.java_type);
+        cur_target = Some(
+            model
+                .resolve_entity(unwrapped_ty)
+                .map(ChainTarget::Entity)
+                .unwrap_or_else(|| ChainTarget::LeafType(f.java_type)),
+        );
+    }
+
+    cur_target
+}
+
+fn unwrap_coll_simple(raw: &str) -> &str {
+    let mut t = raw.trim();
+    if let Some(arr) = t.strip_suffix("[]") {
+        t = arr.trim();
+    }
+    for prefix in ["List<", "Collection<", "Set<", "Optional<", "ArrayList<", "Array<"] {
+        if let Some(rest) = t.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix('>')
+        {
+            return simple_name(inner.trim());
+        }
+    }
+    simple_name(t)
+}
+
+fn build_dynamic_if_clause_snippet(
+    kind: StatementKind,
+    fields: &[crate::model::EntityField],
+) -> String {
+    let mut out = String::new();
+    if kind == StatementKind::Update {
+        out.push_str("\n        <set>\n");
+        for f in fields.iter().filter(|f| f.exist && !f.is_pk) {
+            out.push_str(&format!(
+                "            <if test=\"{} != null\">{} = #{{{}}},</if>\n",
+                f.name, f.column_name, f.name
+            ));
+        }
+        out.push_str("        </set>\n    ");
+    } else {
+        out.push_str("\n        <where>\n");
+        for f in fields.iter().filter(|f| f.exist) {
+            if simple_name(&f.java_type) == "String" {
+                out.push_str(&format!(
+                    "            <if test=\"{n} != null and {n} != ''\">AND {col} = #{{{n}}}</if>\n",
+                    n = f.name,
+                    col = f.column_name
+                ));
+            } else {
+                out.push_str(&format!(
+                    "            <if test=\"{n} != null\">AND {col} = #{{{n}}}</if>\n",
+                    n = f.name,
+                    col = f.column_name
+                ));
+            }
+        }
+        out.push_str("        </where>\n    ");
+    }
+    out
+}
+
+pub fn search_statements(
+    cache: &mut ProjectCache,
+    query: &str,
+    limit: u32,
+) -> SearchPage {
+    let q = query.trim().to_ascii_lowercase();
+    let mut items = Vec::new();
+    let max = limit.clamp(1, 200) as usize;
+
+    for model in cache.projects.values_mut() {
+        for xml in model.all_xmls() {
+            for stmt in xml.statements {
+                let fqn = format!("{}.{}", xml.namespace, stmt.id);
+                if q.is_empty()
+                    || fqn.to_ascii_lowercase().contains(&q)
+                    || stmt.id.to_ascii_lowercase().contains(&q)
+                {
+                    items.push(SearchItem {
+                        id: fqn,
+                        title: format!("{} ({})", stmt.id, stmt.kind.tag_name()),
+                        description: Some(xml.namespace.clone()),
+                        target: SearchTarget::Location(Location {
+                            path: xml.path.clone(),
+                            range: stmt.id_range,
+                        }),
+                    });
+                }
+            }
+        }
+        for mapper in model.all_mappers() {
+            for method in mapper.methods {
+                let fqn = format!("{}.{}", mapper.fqn, method.name);
+                if q.is_empty() || fqn.to_ascii_lowercase().contains(&q) {
+                    items.push(SearchItem {
+                        id: fqn,
+                        title: format!("{}.{}()", mapper.simple_name, method.name),
+                        description: Some(mapper.fqn.clone()),
+                        target: SearchTarget::Location(Location {
+                            path: mapper.path.clone(),
+                            range: method.name_range,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    let has_more = items.len() > max;
+    items.truncate(max);
+    SearchPage { items, has_more }
+}
+
+pub fn provide_document_symbols(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+) -> Vec<DocumentSymbol> {
+    model.ensure_lookup();
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+        return Vec::new();
+    };
+    let idx = LineIndex::new(&doc.text);
+    let doc_range = idx.range(&doc.text, 0, doc.text.len());
+    let mut symbols = vec![DocumentSymbol {
+        name: xml.namespace.clone(),
+        detail: "MyBatis Mapper".into(),
+        kind: "namespace".into(),
+        range: doc_range,
+        selection_range: xml.namespace_range,
+        parent: None,
+    }];
+    for rm in &xml.result_maps {
+        symbols.push(DocumentSymbol {
+            name: rm.id.clone(),
+            detail: format!("resultMap -> {}", simple_name(&rm.type_name)),
+            kind: "struct".into(),
+            range: rm.full_range,
+            selection_range: rm.id_range,
+            parent: Some(0),
+        });
+    }
+    for frag in &xml.sql_fragments {
+        symbols.push(DocumentSymbol {
+            name: frag.id.clone(),
+            detail: "<sql> fragment".into(),
+            kind: "constant".into(),
+            range: frag.full_range,
+            selection_range: frag.id_range,
+            parent: Some(0),
+        });
+    }
+    for stmt in &xml.statements {
+        let mut detail = format!("<{}>", stmt.kind.tag_name());
+        if let Some(rm) = &stmt.result_map {
+            detail.push_str(&format!(" -> resultMap:{rm}"));
+        } else if let Some(rt) = &stmt.result_type {
+            detail.push_str(&format!(" -> {}", simple_name(rt)));
+        }
+        symbols.push(DocumentSymbol {
+            name: stmt.id.clone(),
+            detail,
+            kind: "method".into(),
+            range: stmt.full_range,
+            selection_range: stmt.id_range,
+            parent: Some(0),
+        });
+    }
+    symbols
+}
+
+pub fn provide_folding(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<FoldRange> {
+    model.ensure_lookup();
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+        return Vec::new();
+    };
+    let mut folds = Vec::new();
+    let mut push_range = |r: Range| {
+        if r.end.line > r.start.line {
+            folds.push(FoldRange {
+                start_line: r.start.line,
+                end_line: r.end.line,
+                kind: "region".into(),
+            });
+        }
+    };
+    for rm in &xml.result_maps {
+        push_range(rm.full_range);
+    }
+    for frag in &xml.sql_fragments {
+        push_range(frag.full_range);
+    }
+    for stmt in &xml.statements {
+        push_range(stmt.full_range);
+    }
+    folds
+}
+
+pub fn provide_document_highlights(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> Vec<Highlight> {
+    model.ensure_lookup();
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    // 1. <sql id> / <include refid>
+    let target_frag = xml
+        .sql_fragments
+        .iter()
+        .find(|f| position_contains(f.id_range, at))
+        .map(|f| f.id.as_str())
+        .or_else(|| {
+            xml.statements
+                .iter()
+                .flat_map(|s| s.includes.iter())
+                .find(|inc| position_contains(inc.range, at))
+                .map(|inc| inc.refid.rsplit('.').next().unwrap_or(&inc.refid))
+        });
+    if let Some(fid) = target_frag {
+        for f in &xml.sql_fragments {
+            if f.id == fid {
+                out.push(Highlight {
+                    range: f.id_range,
+                    kind: "write".into(),
+                });
+            }
+        }
+        for st in &xml.statements {
+            for inc in &st.includes {
+                let short = inc.refid.rsplit('.').next().unwrap_or(&inc.refid);
+                if short == fid {
+                    out.push(Highlight {
+                        range: inc.range,
+                        kind: "read".into(),
+                    });
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2. <resultMap id> / resultMap="..."
+    let target_rm = xml
+        .result_maps
+        .iter()
+        .find(|r| position_contains(r.id_range, at))
+        .map(|r| r.id.as_str())
+        .or_else(|| {
+            xml.statements
+                .iter()
+                .find(|s| s.result_map_range.is_some_and(|rr| position_contains(rr, at)))
+                .and_then(|s| s.result_map.as_deref())
+                .map(|r| r.rsplit('.').next().unwrap_or(r))
+        });
+    if let Some(rid) = target_rm {
+        for r in &xml.result_maps {
+            if r.id == rid {
+                out.push(Highlight {
+                    range: r.id_range,
+                    kind: "write".into(),
+                });
+            }
+            if r.extends.as_deref() == Some(rid)
+                && let Some(er) = r.extends_range
+            {
+                out.push(Highlight {
+                    range: er,
+                    kind: "read".into(),
+                });
+            }
+        }
+        for st in &xml.statements {
+            if st.result_map.as_deref().map(|s| s.rsplit('.').next().unwrap_or(s)) == Some(rid)
+                && let Some(rr) = st.result_map_range
+            {
+                out.push(Highlight {
+                    range: rr,
+                    kind: "read".into(),
+                });
+            }
+        }
+        return out;
+    }
+
+    // 3. #{param} / ${param} within current statement
+    if let Some(st) = xml.statements.iter().find(|s| position_contains(s.full_range, at))
+        && let Some(hit) = st.params.iter().find(|p| position_contains(p.range, at))
+    {
+        for p in &st.params {
+            if p.root_name == hit.root_name {
+                out.push(Highlight {
+                    range: p.inner_range,
+                    kind: "read".into(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn expand_select_star_edit(
+    model: &mut MyBatisProjectModel,
+    xml: &XmlMapper,
+    doc_text: &str,
+    stmt: &crate::model::XmlStatement,
+) -> Option<TextEdit> {
+    let idx = LineIndex::new(doc_text);
+    let body_start = idx.offset(doc_text, stmt.body_range.start)?;
+    let body_end = idx.offset(doc_text, stmt.body_range.end)?;
+    let slice = &doc_text[body_start..body_end];
+    let upper = slice.to_ascii_uppercase();
+    let sel_rel = upper.find("SELECT")?;
+    let from_rel = upper[sel_rel..].find("FROM").map(|p| sel_rel + p)?;
+    let proj_slice = &slice[sel_rel + 6..from_rel];
+    let star_rel = proj_slice.find('*')?;
+    let trim_before_star = proj_slice[..star_rel].trim_end();
+    let (replace_start_rel, alias_prefix) = if let Some(prefix_dot) = trim_before_star.strip_suffix('.') {
+        let alias = prefix_dot
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .last()
+            .unwrap_or("")
+            .trim();
+        let alias_start = sel_rel + 6 + prefix_dot.len().saturating_sub(alias.len());
+        (alias_start, if alias.is_empty() { None } else { Some(alias.to_owned()) })
+    } else {
+        (sel_rel + 6 + star_rel, None)
+    };
+    let replace_end_rel = sel_rel + 6 + star_rel + 1;
+
+    let replacement = if alias_prefix.is_none()
+        && xml.sql_fragments.iter().any(|f| f.id == "Base_Column_List")
+    {
+        "<include refid=\"Base_Column_List\"/>".to_owned()
+    } else {
+        let aliases = parse_sql_table_aliases(&stmt.raw_body);
+        let tbl_name = if let Some(al) = &alias_prefix {
+            aliases.get(&al.to_ascii_lowercase()).cloned()
+        } else {
+            aliases.values().next().cloned()
+        }?;
+        let tbl = model.resolve_table(&tbl_name)?;
+        if tbl.columns.is_empty() {
+            return None;
+        }
+        tbl.columns
+            .iter()
+            .map(|c| match &alias_prefix {
+                Some(a) => format!("{a}.{}", c.name),
+                None => c.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    Some(TextEdit {
+        range: idx.range(doc_text, body_start + replace_start_rel, body_start + replace_end_rel),
+        text: replacement,
+    })
+}
+
+fn sync_params_to_mapper_method_edit(
+    mapper_text: &str,
+    method: &crate::model::MapperMethod,
+    missing: &[String],
+    is_kotlin: bool,
+) -> Option<TextEdit> {
+    if missing.is_empty() {
+        return None;
+    }
+    let idx = LineIndex::new(mapper_text);
+    let name_end = idx.offset(mapper_text, method.name_range.end)?;
+    let full_end = idx.offset(mapper_text, method.full_range.end)?;
+    if full_end <= name_end || full_end > mapper_text.len() {
+        return None;
+    }
+    let sig_slice = &mapper_text[name_end..full_end];
+    let open_rel = sig_slice.find('(')?;
+    let close_rel = sig_slice[open_rel..].find(')').map(|p| open_rel + p)?;
+    let close_abs = name_end + close_rel;
+    let added = missing
+        .iter()
+        .map(|p| {
+            if is_kotlin {
+                format!("@Param(\"{p}\") {p}: String")
+            } else {
+                format!("@Param(\"{p}\") String {p}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = if mapper_text[name_end + open_rel + 1..close_abs].trim().is_empty() {
+        ""
+    } else {
+        ", "
+    };
+    let pos = idx.position(mapper_text, close_abs);
+    Some(TextEdit {
+        range: Range::new(pos, pos),
+        text: format!("{prefix}{added}"),
+    })
+}
+
+fn read_doc_text(model: &MyBatisProjectModel, path: &str) -> Option<String> {
+    model
+        .raw_source_for(path)
+        .map(str::to_owned)
+        .or_else(|| read_doc_or_project_file(path))
+}
+
+fn read_doc_or_project_file(path: &str) -> Option<String> {
+    host::project_of(path).and_then(|p| p.read_file(path).ok())
+}
+
+fn default_xml_path_for_mapper(mapper_path: &str, mapper_simple: &str) -> String {
+    if let Some(idx) = mapper_path.find("/src/main/") {
+        format!(
+            "{}/src/main/resources/mapper/{mapper_simple}.xml",
+            &mapper_path[..idx]
+        )
+    } else {
+        format!("{mapper_simple}.xml")
+    }
+}
+
+fn default_test_path_for_mapper(mapper_path: &str, mapper_simple: &str, is_kt: bool) -> String {
+    let ext = if is_kt { "kt" } else { "java" };
+    let lang_dir = if is_kt { "kotlin" } else { "java" };
+    if let Some((prefix, rest)) = mapper_path
+        .split_once("/src/main/java/")
+        .or_else(|| mapper_path.split_once("/src/main/kotlin/"))
+    {
+        let dir = rest.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if dir.is_empty() {
+            format!("{prefix}/src/test/{lang_dir}/{mapper_simple}Test.{ext}")
+        } else {
+            format!("{prefix}/src/test/{lang_dir}/{dir}/{mapper_simple}Test.{ext}")
+        }
+    } else {
+        format!("src/test/{lang_dir}/{mapper_simple}Test.{ext}")
+    }
+}
+
+fn default_test_config_path_for_doc(doc_path: &str) -> String {
+    if let Some(idx) = doc_path.find("/src/main/") {
+        format!("{}/src/test/resources/mybatisTestConfiguration.xml", &doc_path[..idx])
+    } else {
+        "src/test/resources/mybatisTestConfiguration.xml".into()
+    }
+}
+
+fn extract_member_call_at(before_caret: &str, line_start: usize) -> Option<(&str, &str, usize)> {
+    let bytes = before_caret.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        i -= 1;
+    }
+    let partial = &before_caret[i..];
+    let before_partial = before_caret[..i].trim_end();
+    let before_dot = before_partial.strip_suffix('.')?.trim_end();
+    let r_end = before_dot.len();
+    let mut r_start = r_end;
+    while r_start > 0
+        && (before_dot.as_bytes()[r_start - 1].is_ascii_alphanumeric()
+            || before_dot.as_bytes()[r_start - 1] == b'_')
+    {
+        r_start -= 1;
+    }
+    let recv = &before_dot[r_start..r_end];
+    if recv.is_empty() || !recv.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    Some((recv, partial, line_start + i))
+}
+
+fn infer_local_or_field_type(text: &str, var_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains(var_name) {
+            continue;
+        }
+        // Kotlin: `val userMapper: UserMapper` / `private lateinit var userMapper: UserMapper`
+        if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let lhs_id = lhs
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .rfind(|s| !s.is_empty());
+            if lhs_id == Some(var_name) {
+                let ty = rhs
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                    .find(|s| !s.is_empty());
+                if let Some(t) = ty {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+        // Java: `private final UserMapper userMapper;` or `UserMapper userMapper = ...;`
+        let decl_part = trimmed.split('=').next().unwrap_or(trimmed).trim_end_matches(';').trim();
+        let toks: Vec<&str> = decl_part
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(pos) = toks.iter().position(|t| *t == var_name)
+            && pos > 0
+        {
+            let prev = toks[pos - 1].trim_end_matches(|c: char| c == '?' || c == '>');
+            let base = prev.split('<').next().unwrap_or(prev);
+            if !matches!(
+                base,
+                "var" | "val" | "final" | "private" | "protected" | "public" | "static" | "return"
+            ) && base.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            {
+                return Some(base.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn foreach_attr_quickfix(
+    doc_text: &str,
+    stmt: &crate::model::XmlStatement,
+    at: Position,
+) -> Option<(Range, String)> {
+    let idx = LineIndex::new(doc_text);
+    let bs = idx.offset(doc_text, stmt.body_range.start)?;
+    let be = idx.offset(doc_text, stmt.body_range.end)?;
+    if be <= bs || be > doc_text.len() {
+        return None;
+    }
+    let body = &doc_text[bs..be];
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].find("<foreach") {
+        let abs_s = bs + pos + rel;
+        let gt_rel = doc_text[abs_s..be].find('>')?;
+        let abs_e = abs_s + gt_rel + 1;
+        let r = idx.range(doc_text, abs_s, abs_e);
+        if position_contains(r, at) || position_contains(stmt.full_range, at) {
+            let tag = &doc_text[abs_s..abs_e];
+            let has_coll = tag.contains("collection=");
+            let has_item = tag.contains("item=");
+            if !has_coll || !has_item {
+                let close_suffix = if tag.ends_with("/>") { "/>" } else { ">" };
+                let head = &tag[..tag.len() - close_suffix.len()];
+                let mut fixed = head.trim_end().to_owned();
+                if !has_coll {
+                    fixed.push_str(" collection=\"list\"");
+                }
+                if !has_item {
+                    fixed.push_str(" item=\"item\"");
+                }
+                fixed.push_str(close_suffix);
+                return Some((r, fixed));
+            }
+        }
+        pos += rel + 8;
+    }
+    None
+}
+
+fn raw_where_to_tag_quickfix(
+    doc_text: &str,
+    stmt: &crate::model::XmlStatement,
+    at: Position,
+) -> Option<(Range, String)> {
+    let idx = LineIndex::new(doc_text);
+    let bs = idx.offset(doc_text, stmt.body_range.start)?;
+    let be = idx.offset(doc_text, stmt.body_range.end)?;
+    if be <= bs || be > doc_text.len() {
+        return None;
+    }
+    let body = &doc_text[bs..be];
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    let mut in_where = 0usize;
+    while pos < bytes.len() {
+        if body[pos..].starts_with("<where") {
+            in_where += 1;
+        } else if body[pos..].starts_with("</where>") {
+            in_where = in_where.saturating_sub(1);
+        } else if in_where == 0
+            && body.get(pos..pos + 5).is_some_and(|s| s.eq_ignore_ascii_case("WHERE"))
+        {
+            let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let next_ok = bytes.get(pos + 5).is_none_or(|b| !b.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                let after = body[pos + 5..].trim_start();
+                let up_after = after.to_ascii_uppercase();
+                let bad = after.starts_with("<if")
+                    || up_after.starts_with("AND ")
+                    || up_after.starts_with("OR ");
+                if bad {
+                    let abs_where_start = bs + pos;
+                    let where_span_end = abs_where_start + 5;
+                    let r = idx.range(doc_text, abs_where_start, where_span_end);
+                    let tail_end_rel = body[pos + 5..]
+                        .to_ascii_uppercase()
+                        .find("ORDER BY")
+                        .or_else(|| body[pos + 5..].to_ascii_uppercase().find("GROUP BY"))
+                        .or_else(|| body[pos + 5..].to_ascii_uppercase().find("LIMIT"))
+                        .map(|p| pos + 5 + p)
+                        .unwrap_or(body.len());
+                    if position_contains(stmt.full_range, at) || position_contains(r, at) {
+                        let inner = body[pos + 5..tail_end_rel].trim();
+                        let full_replace = idx.range(doc_text, abs_where_start, bs + tail_end_rel);
+                        return Some((
+                            full_replace,
+                            format!("<where>\n            {inner}\n        </where>\n        "),
+                        ));
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn select_missing_result_quickfix(
+    model: &mut MyBatisProjectModel,
+    xml: &XmlMapper,
+    mapper: Option<&MapperInterface>,
+    doc_text: &str,
+    stmt: &crate::model::XmlStatement,
+) -> Option<TextEdit> {
+    let idx = LineIndex::new(doc_text);
+    let s_start = idx.offset(doc_text, stmt.full_range.start)?;
+    let open_end_rel = doc_text[s_start..].find('>')?;
+    let insert_abs = s_start + open_end_rel;
+    let pos = idx.position(doc_text, insert_abs);
+    let attr = if xml.result_maps.iter().any(|r| r.id == "BaseResultMap") {
+        " resultMap=\"BaseResultMap\"".to_owned()
+    } else if let Some(first_rm) = xml.result_maps.first() {
+        format!(" resultMap=\"{}\"", first_rm.id)
+    } else if let Some(ent) = mapper
+        .and_then(|m| m.entity_type.as_deref())
+        .and_then(|et| model.resolve_entity(simple_name(et)))
+    {
+        format!(" resultType=\"{}\"", ent.fqn)
+    } else {
+        " resultType=\"java.util.Map\"".to_owned()
+    };
+    Some(TextEdit {
+        range: Range::new(pos, pos),
+        text: attr,
+    })
+}
+
+pub fn provide_code_lenses(model: &mut MyBatisProjectModel, doc: &ProviderDoc) -> Vec<CodeLens> {
+    model.ensure_lookup();
+    let mut lenses = Vec::new();
+    if doc.language == "xml" {
+        if let Some(xml) = model.all_xmls().into_iter().find(|x| x.path == doc.path) {
+            let mapper_opt = model
+                .all_mappers()
+                .into_iter()
+                .find(|m| m.fqn == xml.namespace);
+            for stmt in &xml.statements {
+                lenses.push(CodeLens {
+                    range: stmt.id_range,
+                    title: "▶ Run Dynamic SQL".into(),
+                    command: "evaluate-statement-at-caret".into(),
+                    argument: Some(format!("{}#{}", xml.namespace, stmt.id)),
+                });
+                if let Some(mapper) = &mapper_opt
+                    && let Some(method) = mapper.methods.iter().find(|m| m.name == stmt.id)
+                {
+                    lenses.push(CodeLens {
+                        range: stmt.id_range,
+                        title: format!("⇄ {}", mapper.simple_name),
+                        command: "jump-to-counterpart".into(),
+                        argument: Some(format!("java:{}#{}", mapper.path, method.line)),
+                    });
+                }
+            }
+        }
+    } else if doc.language == "java" || doc.language == "kotlin" {
+        if let Some(mapper) = model.all_mappers().into_iter().find(|m| m.path == doc.path) {
+            let xml_opt = model
+                .all_xmls()
+                .into_iter()
+                .find(|x| x.namespace == mapper.fqn);
+            for method in &mapper.methods {
+                if method.is_default_method {
+                    continue;
+                }
+                let matched_stmt = xml_opt
+                    .as_ref()
+                    .and_then(|x| {
+                        x.statements
+                            .iter()
+                            .find(|s| s.id == method.name)
+                            .map(|s| (&x.path, s.line))
+                    });
+                if let Some((xml_path, stmt_line)) = matched_stmt {
+                    lenses.push(CodeLens {
+                        range: method.name_range,
+                        title: "⇄ XML".into(),
+                        command: "jump-to-counterpart".into(),
+                        argument: Some(format!("xml:{xml_path}#{stmt_line}")),
+                    });
+                } else if method.sql_annotation.is_none() {
+                    lenses.push(CodeLens {
+                        range: method.name_range,
+                        title: "+ Generate SQL".into(),
+                        command: "generate-sql-from-method".into(),
+                        argument: Some(method.name.clone()),
+                    });
+                }
+                lenses.push(CodeLens {
+                    range: method.name_range,
+                    title: "🧪 TestCase".into(),
+                    command: "generate-testcase".into(),
+                    argument: Some(method.name.clone()),
+                });
+            }
+        }
+    }
+    lenses
+}
+
+pub fn provide_type_definition(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> Vec<Location> {
+    model.ensure_lookup();
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let idx = LineIndex::new(&doc.text);
+    let Some(offset) = idx.offset(&doc.text, at) else {
+        return Vec::new();
+    };
+    let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let line_end = doc.text[offset..]
+        .find('\n')
+        .map(|n| offset + n)
+        .unwrap_or(doc.text.len());
+    let line = &doc.text[line_start..line_end];
+    let col_off = offset.saturating_sub(line_start);
+
+    for attr in ["resultType=\"", "parameterType=\"", "ofType=\"", "javaType=\"", "type=\""] {
+        let mut pos = 0usize;
+        while let Some(rel) = line[pos..].find(attr) {
+            let val_start = pos + rel + attr.len();
+            let Some(end_rel) = line[val_start..].find('"') else {
+                break;
+            };
+            let val_end = val_start + end_rel;
+            if col_off >= val_start && col_off <= val_end {
+                let val = line[val_start..val_end].trim();
+                if let Some(ent) = model.resolve_entity(val) {
+                    return vec![Location {
+                        path: ent.path,
+                        range: ent.name_range,
+                    }];
+                }
+            }
+            pos = val_end + 1;
+        }
+    }
+    Vec::new()
+}
+
+pub fn provide_spring_config_completions(
+    doc: &ProviderDoc,
+    idx: &LineIndex,
+    offset: usize,
+) -> Vec<CompletionItem> {
+    let file_low = doc
+        .path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&doc.path)
+        .to_ascii_lowercase();
+    if !file_low.contains("application")
+        && !file_low.contains("bootstrap")
+        && !file_low.contains("mybatis")
+    {
+        return Vec::new();
+    }
+
+    let is_props = doc.language == "properties";
+    let line_start = doc.text[..offset].rfind('\n').map(|n| n + 1).unwrap_or(0);
+    let before = &doc.text[line_start..offset];
+    let typed = before.trim_start().to_ascii_lowercase();
+    let rep_start = line_start + (before.len() - before.trim_start().len());
+    let replace_range = idx.range(&doc.text, rep_start, offset);
+
+    let keys: &[(&str, &str, &str)] = &[
+        (
+            "mybatis.mapper-locations",
+            "classpath*:/mapper/**/*.xml",
+            "Ant-style locations for MyBatis XML mapper files",
+        ),
+        (
+            "mybatis.type-aliases-package",
+            "com.example.entity",
+            "Packages scanned for MyBatis type aliases",
+        ),
+        (
+            "mybatis.config-location",
+            "classpath:mybatis-config.xml",
+            "Path to standalone mybatis-config.xml",
+        ),
+        (
+            "mybatis.configuration.map-underscore-to-camel-case",
+            "true",
+            "Automatically map snake_case DB columns to camelCase properties",
+        ),
+        (
+            "mybatis.configuration.log-impl",
+            "org.apache.ibatis.logging.stdout.StdOutImpl",
+            "Print MyBatis Preparing/Parameters SQL logs to console",
+        ),
+        (
+            "mybatis.configuration.call-setters-on-nulls",
+            "true",
+            "Call setters when DB column value is NULL",
+        ),
+        (
+            "mybatis-plus.mapper-locations",
+            "classpath*:/mapper/**/*.xml",
+            "MyBatis-Plus XML mapper locations",
+        ),
+        (
+            "mybatis-plus.type-aliases-package",
+            "com.example.entity",
+            "MyBatis-Plus entity packages",
+        ),
+        (
+            "mybatis-plus.global-config.db-config.id-type",
+            "auto",
+            "Primary key strategy: auto, assign_id, assign_uuid, input",
+        ),
+        (
+            "mybatis-plus.global-config.db-config.logic-delete-field",
+            "deleted",
+            "MyBatis-Plus logical delete field name",
+        ),
+        (
+            "mybatis-plus.global-config.db-config.table-prefix",
+            "t_",
+            "Default table name prefix for MyBatis-Plus entities",
+        ),
+        (
+            "mybatis-plus.configuration.log-impl",
+            "org.apache.ibatis.logging.stdout.StdOutImpl",
+            "Print MyBatis-Plus SQL logs to console",
+        ),
+        (
+            "mybatis-flex.mapper-locations",
+            "classpath*:/mapper/**/*.xml",
+            "MyBatis-Flex XML mapper locations",
+        ),
+        (
+            "mybatis-flex.configuration.map-underscore-to-camel-case",
+            "true",
+            "MyBatis-Flex snake_case to camelCase mapping",
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for (order, (key, sample, desc)) in keys.iter().enumerate() {
+        let leaf = key.rsplit('.').next().unwrap_or(key);
+        if !typed.is_empty()
+            && !key.contains(&typed)
+            && !leaf.contains(&typed)
+        {
+            continue;
+        }
+        let mut it = CompletionItem::new(key, CompletionKind::Property);
+        it.insert_text = if is_props {
+            format!("{key}={sample}")
+        } else {
+            format!("{key}: {sample}")
+        };
+        it.replace = Some(replace_range);
+        it.detail = Some((*desc).into());
+        it.sort_text = Some(format!("{order:03}"));
+        out.push(it);
+    }
+    out
+}
+
+fn fix_single_char_ognl(expr: &str) -> String {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = String::with_capacity(expr.len() + 16);
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i] == '\'' && chars[i + 1] != '\'' && chars[i + 2] == '\'' {
+            out.push('\'');
+            out.push(chars[i + 1]);
+            out.push('\'');
+            out.push_str(".toString()");
+            i += 3;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn camel_name_from_mapper(mapper_name: &str) -> String {
+    let base = mapper_name
+        .trim_end_matches("Mapper")
+        .trim_end_matches("Dao");
+    crate::text_util::camel_to_snake(base)
+}
+
+#[allow(dead_code)]
+fn _unused_types_guard(_: (&EntityClass, &MapperInterface, &XmlMapper)) {}

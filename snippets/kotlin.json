@@ -1,0 +1,29 @@
+{
+  "MyBatis Kotlin Mapper": {
+    "prefix": ["mbmapper"],
+    "body": [
+      "@Mapper",
+      "interface ${1:UserMapper} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "MyBatis @Mapper Kotlin interface"
+  },
+  "MyBatis-Plus Kotlin BaseMapper": {
+    "prefix": ["mpmapper"],
+    "body": [
+      "@Mapper",
+      "interface ${1:UserMapper} : BaseMapper<${2:User}> {",
+      "\t$0",
+      "}"
+    ],
+    "description": "MyBatis-Plus Kotlin BaseMapper interface"
+  },
+  "MyBatis Kotlin Param": {
+    "prefix": ["mbp"],
+    "body": [
+      "@Param(\"${1:name}\") ${1:name}: ${2:String}$0"
+    ],
+    "description": "MyBatis @Param Kotlin parameter"
+  }
+}

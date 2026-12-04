@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Optional project-relative or absolute path to a specific Mapper or XML file. Omit to validate the whole project."
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["all", "error", "warning"],
+      "description": "Filter diagnostics by minimum severity."
+    }
+  },
+  "additionalProperties": false
+}

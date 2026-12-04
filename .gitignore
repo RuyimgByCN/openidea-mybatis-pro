@@ -1,0 +1,8 @@
+/target/
+/dist/plugin.wasm
+/*.oiplugin
+*.key
+*.swp
+/web-src/node_modules/
+/agent-src/build/
+.DS_Store

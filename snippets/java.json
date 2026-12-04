@@ -1,0 +1,53 @@
+{
+  "MyBatis Mapper Interface": {
+    "prefix": ["mbmapper"],
+    "body": [
+      "@Mapper",
+      "public interface ${1:UserMapper} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "MyBatis @Mapper interface"
+  },
+  "MyBatis-Plus BaseMapper": {
+    "prefix": ["mpmapper"],
+    "body": [
+      "@Mapper",
+      "public interface ${1:UserMapper} extends BaseMapper<${2:User}> {",
+      "\t$0",
+      "}"
+    ],
+    "description": "MyBatis-Plus @Mapper interface extending BaseMapper"
+  },
+  "MyBatis Select Annotation": {
+    "prefix": ["mbsel"],
+    "body": [
+      "@Select(\"SELECT * FROM ${1:table_name} WHERE ${2:id} = #{${3:id}}\")",
+      "${4:Entity} ${5:selectById}(@Param(\"${3:id}\") ${6:Long} ${3:id});$0"
+    ],
+    "description": "MyBatis @Select annotated mapper method"
+  },
+  "MyBatis Param": {
+    "prefix": ["mbp"],
+    "body": [
+      "@Param(\"${1:name}\") ${2:String} ${1:name}$0"
+    ],
+    "description": "MyBatis @Param method parameter"
+  },
+  "MyBatis-Plus TableField": {
+    "prefix": ["mptf"],
+    "body": [
+      "@TableField(\"${1:column_name}\")",
+      "private ${2:String} ${3:fieldName};$0"
+    ],
+    "description": "MyBatis-Plus @TableField property"
+  },
+  "MyBatis-Plus LambdaQueryWrapper": {
+    "prefix": ["mplqw"],
+    "body": [
+      "LambdaQueryWrapper<${1:Entity}> ${2:wrapper} = Wrappers.<${1:Entity}>lambdaQuery()",
+      "\t\t.eq(${1:Entity}::get${3:Status}, ${4:status});$0"
+    ],
+    "description": "MyBatis-Plus LambdaQueryWrapper builder"
+  }
+}

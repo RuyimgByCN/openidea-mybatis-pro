@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "namespace": {
+      "type": "string",
+      "description": "Mapper FQN or XML namespace (required unless xmlSnippet is provided)."
+    },
+    "statementId": {
+      "type": "string",
+      "description": "XML statement id inside the namespace."
+    },
+    "xmlSnippet": {
+      "type": "string",
+      "description": "Optional standalone MyBatis XML statement snippet to evaluate directly."
+    },
+    "params": {
+      "type": "object",
+      "description": "JSON parameter object used to evaluate OGNL expressions and bind #{}/$ {} placeholders."
+    }
+  },
+  "additionalProperties": false
+}
