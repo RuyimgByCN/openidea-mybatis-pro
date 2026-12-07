@@ -1,0 +1,34 @@
+{
+  "type": "object",
+  "properties": {
+    "sourceId": {
+      "type": "string",
+      "description": "Connected OpenIDEA Database sourceId. Optional if only one connected data source is active."
+    },
+    "sql": {
+      "type": "string",
+      "description": "Direct SQL statement to execute on the connected data source (overrides namespace/statementId/xmlSnippet when provided)."
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Mapper FQN or XML namespace when evaluating a MyBatis statement before execution."
+    },
+    "statementId": {
+      "type": "string",
+      "description": "XML statement id inside the namespace to evaluate and execute."
+    },
+    "xmlSnippet": {
+      "type": "string",
+      "description": "Optional standalone MyBatis XML dynamic SQL snippet to evaluate and execute."
+    },
+    "params": {
+      "type": "object",
+      "description": "JSON parameter object used to evaluate OGNL expressions and bind #{}/${} placeholders when using namespace/statementId or xmlSnippet."
+    },
+    "maxRows": {
+      "type": "integer",
+      "description": "Maximum rows to return (clamped by host to 1..=1000, default 100)."
+    }
+  },
+  "additionalProperties": false
+}

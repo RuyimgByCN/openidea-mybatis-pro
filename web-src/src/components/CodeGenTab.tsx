@@ -1,25 +1,35 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { bridge } from "../bridge";
-import type { GeneratedArtifactDto, ProjectSnapshot } from "../types";
+import type { ConnectedDataSourceDto, GeneratedArtifactDto, ProjectSnapshot } from "../types";
 
 type SubMode = "crud" | "method" | "java2ddl" | "sql2mybatis" | "join" | "testcase" | "mock";
 
 export function CodeGenTab({
   snapshot,
+  pendingPayload,
   isZh,
   onToast,
   onRefresh,
+  onSnapshotChange,
 }: {
   snapshot: ProjectSnapshot;
+  pendingPayload?: Record<string, unknown> | null;
   isZh: boolean;
   onToast: (msg: string) => void;
   onRefresh: () => void;
+  onSnapshotChange: (snap: ProjectSnapshot) => void;
 }) {
   const [mode, setMode] = useState<SubMode>("crud");
   const [ddlInput, setDdlInput] = useState(
     "CREATE TABLE sys_order (\n  id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT 'Order ID',\n  order_no VARCHAR(64) NOT NULL COMMENT 'Order Number',\n  user_id BIGINT NOT NULL,\n  amount DECIMAL(12, 2),\n  status VARCHAR(16),\n  created_at DATETIME\n) COMMENT='Orders';",
   );
   const [selectedTable, setSelectedTable] = useState(snapshot.tables[0]?.name ?? "");
+  const [selectedDbTables, setSelectedDbTables] = useState<string[]>([]);
+  const [sources, setSources] = useState<ConnectedDataSourceDto[]>(snapshot.connectedSources ?? []);
+  const [selectedSourceId, setSelectedSourceId] = useState(snapshot.connectedSources?.[0]?.sourceId ?? "");
+  const [schemas, setSchemas] = useState<string[]>([]);
+  const [selectedSchema, setSelectedSchema] = useState("");
+  const [syncingDb, setSyncingDb] = useState(false);
   const [framework, setFramework] = useState(snapshot.defaultFramework === "auto" ? "mybatis-plus" : snapshot.defaultFramework);
   const [dialect, setDialect] = useState(snapshot.defaultDialect || "mysql");
   const [pkg, setPkg] = useState("com.example");
@@ -55,6 +65,123 @@ export function CodeGenTab({
   // DDL Schema Diff
   const [oldSchemaDdl, setOldSchemaDdl] = useState("CREATE TABLE sys_user (id BIGINT PRIMARY KEY, user_name VARCHAR(64));");
   const [newSchemaDdl, setNewSchemaDdl] = useState("CREATE TABLE sys_user (id BIGINT PRIMARY KEY, user_name VARCHAR(128) NOT NULL, email VARCHAR(128));");
+  const [entitySyncDiff, setEntitySyncDiff] = useState<{
+    entityPath: string;
+    entityName: string;
+    tableName: string;
+    tableSource: string;
+    missingInEntity: string[];
+    missingInDb: string[];
+    mergedEntity: string;
+    alterDdl: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setSources(snapshot.connectedSources ?? []);
+    if (!selectedSourceId && snapshot.connectedSources?.length) {
+      setSelectedSourceId(snapshot.connectedSources[0].sourceId);
+    }
+    if (!selectedTable && snapshot.tables.length > 0) {
+      setSelectedTable(snapshot.tables[0].name);
+    }
+  }, [snapshot.connectedSources, snapshot.tables, selectedSourceId, selectedTable]);
+
+  useEffect(() => {
+    if (!pendingPayload) return;
+    if (typeof pendingPayload.subTab === "string") {
+      const sub = pendingPayload.subTab as SubMode;
+      if (["crud", "method", "java2ddl", "sql2mybatis", "join", "testcase", "mock"].includes(sub)) {
+        setMode(sub);
+      }
+    }
+    if (typeof pendingPayload.selectedTable === "string" && pendingPayload.selectedTable) {
+      setSelectedTable(pendingPayload.selectedTable);
+    }
+    if (Array.isArray(pendingPayload.selectedTables)) {
+      const nextTables = pendingPayload.selectedTables.filter(
+        (t): t is string => typeof t === "string" && t.length > 0,
+      );
+      setSelectedDbTables(nextTables);
+      if (!pendingPayload.selectedTable && nextTables.length > 0) {
+        setSelectedTable(nextTables[0]);
+      }
+    }
+    if (typeof pendingPayload.dialect === "string" && pendingPayload.dialect) {
+      setDialect(pendingPayload.dialect);
+    }
+  }, [pendingPayload]);
+
+  const loadSchemas = async (sid: string) => {
+    if (!sid) {
+      setSchemas([]);
+      setSelectedSchema("");
+      return;
+    }
+    try {
+      const res = await bridge.rpc<{ schemas: string[] }>("listDatabaseSchemas", { sourceId: sid });
+      setSchemas(res.schemas);
+      setSelectedSchema("");
+    } catch {
+      setSchemas([]);
+      setSelectedSchema("");
+    }
+  };
+
+  const refreshSources = async () => {
+    try {
+      const res = await bridge.rpc<{ sources: ConnectedDataSourceDto[]; denied?: boolean; message?: string }>(
+        "listConnectedSources",
+      );
+      if (res.denied) {
+        onToast(
+          isZh
+            ? "缺少 database.schema 权限，请在插件权限中允许或先信任当前项目"
+            : res.message || "Missing database.schema permission or project not trusted",
+        );
+        return;
+      }
+      setSources(res.sources);
+      const nextSid = res.sources[0]?.sourceId ?? "";
+      setSelectedSourceId(nextSid);
+      if (nextSid) {
+        await loadSchemas(nextSid);
+      } else {
+        onToast(isZh ? "未检测到已连接的 Database 数据源" : "No connected data source in Database tool window");
+      }
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const syncLiveSchemas = async () => {
+    setSyncingDb(true);
+    try {
+      const res = await bridge.rpc<{
+        syncedCount: number;
+        sourcesScanned: number;
+        truncated: boolean;
+        snapshot: ProjectSnapshot;
+      }>("syncLiveSchemas", {
+        sourceId: selectedSourceId || undefined,
+        schema: selectedSchema || undefined,
+      });
+      onSnapshotChange(res.snapshot);
+      if (res.snapshot.tables.length > 0) {
+        const liveFirst = res.snapshot.tables.find((t) => t.source.startsWith("live-db:")) ?? res.snapshot.tables[0];
+        setSelectedTable(liveFirst.name);
+        if (liveFirst.dialect) setDialect(liveFirst.dialect);
+      }
+      onToast(
+        isZh
+          ? `已同步 ${res.syncedCount} 张实时表结构${res.truncated ? "（已达上限）" : ""}`
+          : `Synced ${res.syncedCount} live table(s)${res.truncated ? " (truncated)" : ""}`,
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncingDb(false);
+    }
+  };
 
   const importDdl = async () => {
     try {
@@ -91,7 +218,7 @@ export function CodeGenTab({
     }
   };
 
-  const runBatchCrud = async () => {
+  const runBatchCrud = async (tableNames?: string[]) => {
     try {
       const customAnnotations =
         customMatcher.trim() && customAnn.trim()
@@ -106,6 +233,7 @@ export function CodeGenTab({
         generateController: genCtrl,
         swaggerMode,
         customAnnotations,
+        ...(tableNames && tableNames.length > 0 ? { tableNames } : {}),
       });
       setArtifacts(res.artifacts);
     } catch (e) {
@@ -172,11 +300,45 @@ export function CodeGenTab({
 
       {mode === "crud" && (
         <div className="mb-card">
+          <div className="mb-db-bar">
+            <select
+              className="mb-select"
+              value={selectedSourceId}
+              onChange={(e) => {
+                const sid = e.target.value;
+                setSelectedSourceId(sid);
+                void loadSchemas(sid);
+              }}
+            >
+              <option value="">{isZh ? "(全部已连接数据源)" : "(All connected sources)"}</option>
+              {sources.map((s) => (
+                <option key={s.sourceId} value={s.sourceId}>
+                  {s.name} ({s.driver}{s.database ? ` / ${s.database}` : ""})
+                </option>
+              ))}
+            </select>
+            {schemas.length > 0 && (
+              <select className="mb-select" value={selectedSchema} onChange={(e) => setSelectedSchema(e.target.value)}>
+                <option value="">{isZh ? "(全部非系统 Schema)" : "(All user schemas)"}</option>
+                {schemas.map((sc) => (
+                  <option key={sc} value={sc}>{sc}</option>
+                ))}
+              </select>
+            )}
+            <button className="mb-btn" onClick={refreshSources}>
+              {isZh ? "刷新数据源" : "Refresh Sources"}
+            </button>
+            <button className="mb-btn primary" onClick={syncLiveSchemas} disabled={syncingDb}>
+              {syncingDb
+                ? (isZh ? "同步中..." : "Syncing...")
+                : (isZh ? "同步实时表结构" : "Sync Live DB Tables")}
+            </button>
+          </div>
           <div className="mb-row">
             <select className="mb-select" value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)}>
               <option value="">{isZh ? "(使用下方 DDL)" : "(Use DDL below)"}</option>
               {snapshot.tables.map((t) => (
-                <option key={t.name} value={t.name}>{t.name}</option>
+                <option key={t.name} value={t.name}>{t.name} [{t.source}]</option>
               ))}
             </select>
             <select className="mb-select" value={framework} onChange={(e) => setFramework(e.target.value)}>
@@ -224,13 +386,26 @@ export function CodeGenTab({
           <div className="mb-row">
             <button className="mb-btn" onClick={importDdl}>{isZh ? "导入 DDL 到表列表" : "Import DDL"}</button>
             <button className="mb-btn primary" onClick={runCrud}>{isZh ? "生成单表 CRUD" : "Generate CRUD"}</button>
-            <button className="mb-btn" onClick={runBatchCrud}>{isZh ? "批量生成全部表 CRUD" : "Batch All Tables"}</button>
+            {selectedDbTables.length > 1 && (
+              <button className="mb-btn" onClick={() => runBatchCrud(selectedDbTables)}>
+                {isZh
+                  ? `生成已选 (${selectedDbTables.length} 张表)`
+                  : `Generate Selected (${selectedDbTables.length})`}
+              </button>
+            )}
+            <button className="mb-btn" onClick={() => runBatchCrud()}>{isZh ? "批量生成全部表 CRUD" : "Batch All Tables"}</button>
             <button className="mb-btn" onClick={() => exportDocs("markdown")}>Markdown</button>
             <button className="mb-btn" onClick={() => exportDocs("mbg")}>generatorConfig.xml</button>
             {artifacts.length > 0 && (
               <button className="mb-btn" onClick={writeAll}>{isZh ? "写入项目文件" : "Write Files to Project"}</button>
             )}
           </div>
+          {selectedDbTables.length > 1 && (
+            <div className="mb-pill">
+              {isZh ? `已选表 (${selectedDbTables.length}): ` : `Selected DB tables (${selectedDbTables.length}): `}
+              {selectedDbTables.join(", ")}
+            </div>
+          )}
           {singleOutput && <pre className="mb-code">{singleOutput}</pre>}
           {artifacts.map((a) => (
             <div key={a.path} className="mb-card" style={{ padding: 8 }}>
@@ -318,6 +493,81 @@ export function CodeGenTab({
             </button>
           </div>
           {singleOutput && <pre className="mb-code">{singleOutput}</pre>}
+          <hr className="mb-divider" />
+          <div className="mb-field-label">
+            {isZh ? "实体类 ↔ 数据库表 双向对比同步" : "Live DB ↔ Entity Bidirectional Sync"}
+          </div>
+          <div className="mb-row">
+            <button
+              className="mb-btn"
+              onClick={async () => {
+                const targetEntity = entityName || snapshot.entities[0]?.fqn || "";
+                if (!targetEntity) {
+                  onToast(isZh ? "未找到可对比的实体类" : "No entity class found");
+                  return;
+                }
+                try {
+                  const res = await bridge.rpc<NonNullable<typeof entitySyncDiff>>("syncEntityWithDb", {
+                    entityName: targetEntity,
+                    tableName: selectedTable || undefined,
+                    dialect,
+                  });
+                  setEntitySyncDiff(res);
+                } catch (e) {
+                  onToast(e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
+              {isZh ? "对比 Entity ↔ DB 表" : "Compare Entity ↔ DB"}
+            </button>
+            {entitySyncDiff?.entityPath && entitySyncDiff.mergedEntity && (
+              <button
+                className="mb-btn"
+                onClick={async () => {
+                  try {
+                    await bridge.rpc("syncEntityWithDb", {
+                      entityName: entityName || entitySyncDiff.entityName,
+                      tableName: entitySyncDiff.tableName,
+                      dialect,
+                      openDiff: true,
+                    });
+                  } catch (e) {
+                    onToast(e instanceof Error ? e.message : String(e));
+                  }
+                }}
+              >
+                {isZh ? "预览 Entity Diff" : "Preview Entity Diff"}
+              </button>
+            )}
+            {entitySyncDiff?.mergedEntity && (
+              <button
+                className="mb-btn"
+                onClick={() => copyOut(entitySyncDiff.mergedEntity)}
+              >
+                {isZh ? "复制合并后 Entity" : "Copy Merged Entity"}
+              </button>
+            )}
+          </div>
+          {entitySyncDiff && (
+            <div className="mb-card" style={{ padding: 8, marginTop: 6 }}>
+              <div className="mb-pill">
+                {entitySyncDiff.entityName} ↔ {entitySyncDiff.tableName} ({entitySyncDiff.tableSource})
+              </div>
+              <div className="mb-row" style={{ marginTop: 6 }}>
+                <span>
+                  {isZh ? "DB 有但 Entity 缺失: " : "Missing in Entity: "}
+                  <strong>{entitySyncDiff.missingInEntity.length > 0 ? entitySyncDiff.missingInEntity.join(", ") : (isZh ? "无" : "None")}</strong>
+                </span>
+                <span>
+                  {isZh ? "Entity 有但 DB 缺失: " : "Missing in DB: "}
+                  <strong>{entitySyncDiff.missingInDb.length > 0 ? entitySyncDiff.missingInDb.join(", ") : (isZh ? "无" : "None")}</strong>
+                </span>
+              </div>
+              {entitySyncDiff.alterDdl && (
+                <pre className="mb-code">{entitySyncDiff.alterDdl}</pre>
+              )}
+            </div>
+          )}
           <hr className="mb-divider" />
           <div className="mb-field-label">{isZh ? "DDL 结构对比 (Schema Diff)" : "DDL vs DDL Schema Diff"}</div>
           <div className="mb-row" style={{ alignItems: "stretch" }}>

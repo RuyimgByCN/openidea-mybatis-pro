@@ -677,6 +677,8 @@ pub struct MyBatisProjectModel {
     pub scanned: bool,
     pub files: BTreeMap<String, FileFacts>,
     pub file_hashes: BTreeMap<String, u64>,
+    pub live_db_tables: BTreeMap<String, DdlTable>,
+    pub synced_live_db_version: u64,
     pub pasted_tables: BTreeMap<String, DdlTable>,
     pub synced_pasted_version: u64,
     pub detected_frameworks: Vec<String>,
@@ -966,6 +968,9 @@ impl MyBatisProjectModel {
                     .insert(table.name.to_ascii_lowercase(), table.clone());
             }
         }
+        for (k, t) in &self.live_db_tables {
+            self.tables_by_name.insert(k.to_ascii_lowercase(), t.clone());
+        }
         for (k, t) in &self.pasted_tables {
             self.tables_by_name.insert(k.to_ascii_lowercase(), t.clone());
         }
@@ -1128,6 +1133,9 @@ impl MyBatisProjectModel {
             return self.tables_by_name.get(&key).cloned();
         }
         if let Some(t) = self.pasted_tables.get(&key) {
+            return Some(t.clone());
+        }
+        if let Some(t) = self.live_db_tables.get(&key) {
             return Some(t.clone());
         }
         self.ensure_lookup();

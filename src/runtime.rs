@@ -1,7 +1,14 @@
-use crate::model::MyBatisConfig;
-use openidea_plugin::{HttpRequest, NotificationLevel, PluginDataSource, Project, host};
+use crate::model::{DdlColumn, DdlTable, ForeignKeyRef, MyBatisConfig, SqlDialect};
+use crate::parser_ddl::{parse_sql_type_str, sql_type_to_java};
+use crate::text_util::snake_to_camel;
+use openidea_plugin::{
+    ConnectedDataSource, DatabaseQueryResult, DatabaseTableRef, DatabaseTableSchema,
+    DatabaseTableSummary, Error, HttpRequest, NotificationLevel, PluginDataSource, Position, Project,
+    host,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +21,485 @@ pub struct CapturedSqlEntry {
     pub executable_sql: String,
     pub total_rows: Option<u64>,
     pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedSourceDto {
+    pub source_id: String,
+    pub name: String,
+    pub driver: String,
+    pub database: Option<String>,
+}
+
+impl From<ConnectedDataSource> for ConnectedSourceDto {
+    fn from(s: ConnectedDataSource) -> Self {
+        Self {
+            source_id: s.source_id,
+            name: s.name,
+            driver: s.driver,
+            database: s.database,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseTableSummaryDto {
+    pub name: String,
+    pub kind: String,
+    pub comment: Option<String>,
+}
+
+impl From<DatabaseTableSummary> for DatabaseTableSummaryDto {
+    fn from(t: DatabaseTableSummary) -> Self {
+        Self {
+            name: t.name,
+            kind: t.kind,
+            comment: t.comment,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseQueryColumnDto {
+    pub name: String,
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseQueryResultDto {
+    pub columns: Vec<DatabaseQueryColumnDto>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub affected: Option<u64>,
+    pub has_more: bool,
+    pub elapsed_ms: u64,
+}
+
+impl From<DatabaseQueryResult> for DatabaseQueryResultDto {
+    fn from(r: DatabaseQueryResult) -> Self {
+        Self {
+            columns: r
+                .columns
+                .into_iter()
+                .map(|c| DatabaseQueryColumnDto {
+                    name: c.name,
+                    type_name: c.type_name,
+                })
+                .collect(),
+            rows: r.rows,
+            affected: r.affected,
+            has_more: r.has_more,
+            elapsed_ms: r.elapsed_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSyncReport {
+    pub sources_scanned: usize,
+    pub schemas_scanned: usize,
+    pub tables: Vec<DdlTable>,
+    pub truncated: bool,
+}
+
+pub fn driver_to_sql_dialect(driver: &str) -> SqlDialect {
+    match driver.trim().to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" => SqlDialect::PostgreSql,
+        "oracle" => SqlDialect::Oracle,
+        "sqlserver" | "mssql" => SqlDialect::SqlServer,
+        "sqlite" => SqlDialect::Sqlite,
+        _ => SqlDialect::MySql,
+    }
+}
+
+fn is_system_schema(schema: &str) -> bool {
+    matches!(
+        schema.trim().to_ascii_lowercase().as_str(),
+        "information_schema"
+            | "pg_catalog"
+            | "pg_toast"
+            | "mysql"
+            | "performance_schema"
+            | "sys"
+    )
+}
+
+pub fn table_schema_to_ddl_table(
+    table_name: &str,
+    schema_name: Option<&str>,
+    driver: &str,
+    source_label: &str,
+    schema: &DatabaseTableSchema,
+) -> DdlTable {
+    let dialect = driver_to_sql_dialect(driver);
+    let mut columns = Vec::with_capacity(schema.columns.len());
+    let mut primary_keys = Vec::new();
+
+    for col in &schema.columns {
+        let (sql_type, length, scale) = parse_sql_type_str(&col.data_type);
+        let java_type = sql_type_to_java(&sql_type, length, scale);
+        let java_field = snake_to_camel(&col.name);
+        if col.primary_key {
+            primary_keys.push(col.name.clone());
+        }
+        let default_low = col
+            .default_value
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let dtype_low = col.data_type.to_ascii_lowercase();
+        let auto_increment = col.primary_key
+            && (dtype_low.contains("serial")
+                || dtype_low.contains("identity")
+                || dtype_low.contains("autoincrement")
+                || default_low.contains("nextval("));
+        columns.push(DdlColumn {
+            name: col.name.clone(),
+            sql_type,
+            length,
+            scale,
+            nullable: col.nullable && !col.primary_key,
+            is_pk: col.primary_key,
+            auto_increment,
+            default_value: col.default_value.clone(),
+            comment: col.comment.clone().unwrap_or_default(),
+            java_type,
+            java_field,
+        });
+    }
+
+    let foreign_keys = schema
+        .foreign_keys
+        .iter()
+        .filter_map(|fk| {
+            let column = fk.columns.first()?.clone();
+            let ref_column = fk.referenced_columns.first()?.clone();
+            Some(ForeignKeyRef {
+                column,
+                ref_table: fk.referenced_table.clone(),
+                ref_column,
+            })
+        })
+        .collect();
+
+    DdlTable {
+        name: table_name.to_owned(),
+        schema: schema_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        dialect,
+        comment: schema.comment.clone().unwrap_or_default(),
+        source: format!("live-db:{source_label}"),
+        path: None,
+        columns,
+        primary_keys,
+        foreign_keys,
+    }
+}
+
+pub fn list_connected_sources(project: &Project) -> Result<Vec<ConnectedSourceDto>, Error> {
+    let list = project.connected_data_sources()?;
+    Ok(list.into_iter().map(Into::into).collect())
+}
+
+pub fn list_database_schemas(project: &Project, source_id: &str) -> Result<Vec<String>, Error> {
+    project.database_schemas(source_id)
+}
+
+pub fn list_database_tables(
+    project: &Project,
+    source_id: &str,
+    schema: &str,
+) -> Result<Vec<DatabaseTableSummaryDto>, Error> {
+    let list = project.database_tables(source_id, schema)?;
+    Ok(list.into_iter().map(Into::into).collect())
+}
+
+pub fn inspect_database_table(
+    project: &Project,
+    table_ref: &DatabaseTableRef,
+    driver: &str,
+    source_label: &str,
+) -> Result<DdlTable, Error> {
+    let schema = project.database_table_schema(table_ref)?;
+    let schema_name = if table_ref.schema.trim().is_empty() {
+        None
+    } else {
+        Some(table_ref.schema.as_str())
+    };
+    Ok(table_schema_to_ddl_table(
+        &table_ref.table,
+        schema_name,
+        driver,
+        source_label,
+        &schema,
+    ))
+}
+
+/// Opens the IDE's native Query Console for `source_id` (API 1.21 `database.schema`).
+pub fn open_database_console(
+    project: &Project,
+    source_id: &str,
+    sql: Option<&str>,
+    schema: Option<&str>,
+) -> Result<(), Error> {
+    project.database_open_console(source_id, sql, schema)
+}
+
+/// Opens the IDE's native table data viewer for `table_ref` (API 1.21 `database.query`).
+pub fn open_database_table_data(
+    project: &Project,
+    table_ref: &DatabaseTableRef,
+) -> Result<(), Error> {
+    project.database_open_table_data(table_ref)
+}
+
+/// Queries read-only LSP hover Markdown at `(path, at)` (`code.semantics`, API 1.21).
+/// Degrades gracefully to `None` if capability is denied or no language server responds.
+pub fn query_semantic_hover(project: &Project, path: &str, at: Position) -> Option<String> {
+    project
+        .lsp_hover_info(path, at)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the type/definition target (`path` or `jdt://` URI) and collects field/property symbols
+/// (`code.semantics`, API 1.21). Degrades gracefully to `None` when denied or unavailable.
+pub fn query_semantic_type_fields(
+    project: &Project,
+    path: &str,
+    at: Position,
+) -> Option<(String, Vec<String>)> {
+    let target = project
+        .lsp_type_definition(path, at)
+        .ok()
+        .and_then(|locs| locs.into_iter().next())
+        .or_else(|| {
+            project
+                .lsp_definition(path, at)
+                .ok()
+                .and_then(|locs| locs.into_iter().next())
+        })?;
+
+    let syms = project.lsp_document_symbols(&target.path).ok()?;
+    let mut fields = Vec::new();
+    for sym in &syms {
+        let kind_low = sym.kind.to_ascii_lowercase();
+        if matches!(
+            kind_low.as_str(),
+            "field" | "property" | "enummember" | "constant" | "variable"
+        ) && !sym.name.is_empty()
+            && !fields.contains(&sym.name)
+        {
+            fields.push(sym.name.clone());
+            if fields.len() >= 24 {
+                break;
+            }
+        }
+    }
+    if fields.is_empty() {
+        for sym in &syms {
+            if !sym.name.is_empty() && !fields.contains(&sym.name) {
+                fields.push(sym.name.clone());
+                if fields.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some((target.path, fields))
+    }
+}
+
+/// Combines semantic LSP hover + type symbol inspection into an optional Markdown section.
+pub fn resolve_semantic_type_summary(project: &Project, path: &str, at: Position) -> Option<String> {
+    let hover = query_semantic_hover(project, path, at);
+    let type_info = query_semantic_type_fields(project, path, at);
+    if hover.is_none() && type_info.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(h) = hover {
+        parts.push(h);
+    }
+    if let Some((target_path, fields)) = type_info {
+        let field_list = fields
+            .into_iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("**Semantic Target:** `{target_path}`\n**Members:** {field_list}"));
+    }
+    Some(parts.join("\n\n"))
+}
+
+pub fn sync_connected_database_schemas(
+    project: &Project,
+    source_id_filter: Option<&str>,
+    schema_filter: Option<&str>,
+    table_names_filter: Option<&[String]>,
+    max_tables: usize,
+) -> Result<DbSyncReport, Error> {
+    let cap = max_tables.clamp(1, 200);
+    let sources = project.connected_data_sources()?;
+    let target_sources: Vec<_> = if let Some(sid) = source_id_filter.filter(|s| !s.trim().is_empty())
+    {
+        sources.into_iter().filter(|s| s.source_id == sid).collect()
+    } else {
+        sources
+    };
+
+    if target_sources.is_empty() {
+        return Ok(DbSyncReport::default());
+    }
+
+    let name_filter_set: Option<BTreeSet<String>> = table_names_filter
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| arr.iter().map(|n| n.trim().to_ascii_lowercase()).collect());
+
+    let task = host::begin_task("Syncing live database schemas", true);
+    let mut report = DbSyncReport::default();
+
+    for src in &target_sources {
+        if task.is_cancelled() || report.tables.len() >= cap {
+            if report.tables.len() >= cap {
+                report.truncated = true;
+            }
+            break;
+        }
+        report.sources_scanned += 1;
+        task.report(
+            report.tables.len() as u32,
+            Some(cap as u32),
+            Some(&format!("Scanning source {}", src.name)),
+        );
+
+        let schemas: Vec<String> = if let Some(sf) = schema_filter.filter(|s| !s.trim().is_empty())
+        {
+            vec![sf.to_owned()]
+        } else {
+            let discovered = project.database_schemas(&src.source_id)?;
+            if discovered.is_empty() {
+                vec![String::new()]
+            } else {
+                let filtered: Vec<String> = discovered
+                    .into_iter()
+                    .filter(|s| !is_system_schema(s))
+                    .collect();
+                if filtered.is_empty() {
+                    vec![String::new()]
+                } else {
+                    filtered
+                }
+            }
+        };
+
+        for schema_name in schemas {
+            if task.is_cancelled() || report.tables.len() >= cap {
+                if report.tables.len() >= cap {
+                    report.truncated = true;
+                }
+                break;
+            }
+            let summaries = match project.database_tables(&src.source_id, &schema_name) {
+                Ok(v) => v,
+                Err(_) if schema_name.is_empty() => {
+                    match project.database_tables(&src.source_id, "main") {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    }
+                }
+                Err(_) => continue,
+            };
+            report.schemas_scanned += 1;
+
+            for summary in summaries {
+                if task.is_cancelled() {
+                    break;
+                }
+                if report.tables.len() >= cap {
+                    report.truncated = true;
+                    break;
+                }
+                if !summary.kind.is_empty()
+                    && !matches!(
+                        summary.kind.as_str(),
+                        "table" | "view" | "materializedView" | "TABLE" | "VIEW"
+                    )
+                {
+                    continue;
+                }
+                if let Some(filter) = &name_filter_set
+                    && !filter.contains(&summary.name.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                let tbl_ref = DatabaseTableRef {
+                    source_id: src.source_id.clone(),
+                    catalog: src.database.clone(),
+                    schema: schema_name.clone(),
+                    table: summary.name.clone(),
+                };
+                if let Ok(mut ddl) =
+                    inspect_database_table(project, &tbl_ref, &src.driver, &src.source_id)
+                {
+                    if ddl.comment.is_empty()
+                        && let Some(c) = &summary.comment
+                    {
+                        ddl.comment = c.clone();
+                    }
+                    report.tables.push(ddl);
+                }
+                if report.tables.len() % 5 == 0 {
+                    task.report(
+                        report.tables.len() as u32,
+                        Some(cap as u32),
+                        Some(&format!("Synced {} tables", report.tables.len())),
+                    );
+                }
+            }
+        }
+    }
+
+    drop(task);
+    Ok(report)
+}
+
+pub fn build_explain_sql(sql: &str, driver: &str) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"EXPLAIN") {
+        return trimmed.to_owned();
+    }
+    match driver.trim().to_ascii_lowercase().as_str() {
+        "sqlite" => format!("EXPLAIN QUERY PLAN {trimmed}"),
+        "oracle" => format!("EXPLAIN PLAN FOR {trimmed}"),
+        _ => format!("EXPLAIN {trimmed}"),
+    }
+}
+
+pub fn execute_database_sql(
+    project: &Project,
+    source_id: &str,
+    sql: &str,
+    max_rows: Option<u32>,
+) -> Result<DatabaseQueryResultDto, Error> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid("SQL statement cannot be empty".into()));
+    }
+    let limit = max_rows.unwrap_or(100).clamp(1, 1000);
+    let res = project.database_execute_query(source_id, trimmed, Some(limit))?;
+    Ok(res.into())
 }
 
 pub fn parse_port_range(raw: &str) -> (u16, u16) {

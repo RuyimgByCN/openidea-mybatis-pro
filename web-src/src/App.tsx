@@ -26,6 +26,7 @@ function parseTabId(raw: unknown): TabId | null {
 const EMPTY_SNAPSHOT: ProjectSnapshot = {
   root: "",
   detectedFrameworks: [],
+  connectedSources: [],
   mappers: [],
   xmlMappers: [],
   entities: [],
@@ -44,6 +45,7 @@ export default function App() {
   );
   const [locale, setLocale] = useState("en");
   const [activeTab, setActiveTab] = useState<TabId>("mappers");
+  const [pendingPayload, setPendingPayload] = useState<Record<string, unknown> | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [loading, setLoading] = useState(bridge.isHosted);
 
@@ -57,6 +59,7 @@ export default function App() {
     if (init.snapshot) setSnapshot(init.snapshot);
     const pendingTab = parseTabId(init.pending?.tab);
     if (pendingTab) setActiveTab(pendingTab);
+    if (init.pending?.payload) setPendingPayload(init.pending.payload);
     setLoading(false);
   }, []);
 
@@ -118,9 +121,32 @@ export default function App() {
         ) : (
           <>
             {activeTab === "mappers" && <MappersTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
-            {activeTab === "codegen" && <CodeGenTab snapshot={snapshot} isZh={zh} onToast={showToast} onRefresh={refresh} />}
-            {activeTab === "sqllog" && <SqlLogTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
-            {activeTab === "dynamicsql" && <DynamicSqlTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "codegen" && (
+              <CodeGenTab
+                snapshot={snapshot}
+                pendingPayload={pendingPayload}
+                isZh={zh}
+                onToast={showToast}
+                onRefresh={refresh}
+                onSnapshotChange={setSnapshot}
+              />
+            )}
+            {activeTab === "sqllog" && (
+              <SqlLogTab
+                snapshot={snapshot}
+                pendingPayload={pendingPayload}
+                isZh={zh}
+                onToast={showToast}
+              />
+            )}
+            {activeTab === "dynamicsql" && (
+              <DynamicSqlTab
+                snapshot={snapshot}
+                pendingPayload={pendingPayload}
+                isZh={zh}
+                onToast={showToast}
+              />
+            )}
             {activeTab === "aimcp" && <AiMcpTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
             {activeTab === "templates" && <TemplatesTab snapshot={snapshot} isZh={zh} onToast={showToast} onRefresh={refresh} />}
           </>

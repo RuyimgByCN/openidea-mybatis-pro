@@ -189,6 +189,31 @@ fn parse_column_def(line: &str) -> Option<DdlColumn> {
     })
 }
 
+pub fn parse_sql_type_str(raw: &str) -> (String, Option<u32>, Option<u32>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if let Some(rest) = lower.strip_prefix("character varying") {
+        format!("varchar{rest}")
+    } else if let Some(rest) = lower.strip_prefix("double precision") {
+        format!("double{rest}")
+    } else if let Some(rest) = lower.strip_prefix("timestamp with time zone") {
+        format!("timestamptz{rest}")
+    } else if let Some(rest) = lower.strip_prefix("timestamp without time zone") {
+        format!("timestamp{rest}")
+    } else if let Some(rest) = lower.strip_prefix("time without time zone") {
+        format!("time{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    if let Some((ty, len, scale, _)) = read_sql_type(&normalized) {
+        (ty, len, scale)
+    } else if trimmed.is_empty() {
+        ("VARCHAR".into(), None, None)
+    } else {
+        (trimmed.to_owned(), None, None)
+    }
+}
+
 pub fn sql_type_to_java(sql_type: &str, length: Option<u32>, _scale: Option<u32>) -> String {
     let t = sql_type.to_ascii_lowercase();
     match t.as_str() {

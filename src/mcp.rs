@@ -10,18 +10,49 @@ use crate::log_to_sql::convert_mybatis_logs;
 use crate::method_name_sql::generate_sql_from_method_name;
 use crate::model::{MyBatisFramework, SqlDialect};
 use crate::parser_ddl::parse_ddl_tables;
-use openidea_plugin::{Error, Invocation};
+use crate::runtime::{
+    execute_database_sql, list_connected_sources, sync_connected_database_schemas,
+};
+use openidea_plugin::{Error, Invocation, Project, host};
 use serde_json::{Value, json};
+
+fn resolve_mcp_project(root: &str, ctx: &Invocation) -> Option<Project> {
+    if let Some(p) = ctx.project() {
+        return Some(p);
+    }
+    host::projects()
+        .ok()?
+        .into_iter()
+        .find(|p| p.root().ok().as_deref() == Some(root))
+        .or_else(|| host::projects().ok().and_then(|l| l.into_iter().next()))
+}
 
 pub fn handle_mcp_call(
     cache: &mut ProjectCache,
     root: &str,
     tool: &str,
     arguments: &str,
-    _ctx: &Invocation,
+    ctx: &Invocation,
 ) -> Result<String, Error> {
     let args: Value =
         serde_json::from_str(arguments).map_err(|e| Error::Invalid(e.to_string()))?;
+    let proj_opt = resolve_mcp_project(root, ctx);
+
+    if tool == "get_mybatis_context" && args["syncLiveDatabase"].as_bool().unwrap_or(false)
+        && let Some(proj) = &proj_opt
+    {
+        let report = sync_connected_database_schemas(proj, None, None, None, 100)?;
+        let model = cache.get_or_init(root);
+        if !report.tables.is_empty() {
+            for tbl in report.tables {
+                model
+                    .live_db_tables
+                    .insert(tbl.name.to_ascii_lowercase(), tbl);
+            }
+            model.lookup_dirty = true;
+        }
+    }
+
     let model = cache.get_or_init(root);
     model.ensure_lookup();
 
@@ -122,8 +153,14 @@ pub fn handle_mcp_call(
                 })
                 .collect();
 
+            let connected_sources = proj_opt
+                .as_ref()
+                .and_then(|p| list_connected_sources(p).ok())
+                .unwrap_or_default();
+
             Ok(json!({
                 "root": root,
+                "connectedSources": connected_sources,
                 "mappers": mappers,
                 "xmlMappers": xmls,
                 "tables": tables,
@@ -316,6 +353,79 @@ pub fn handle_mcp_call(
                 SqlDialect::from_str_loose(args["dialect"].as_str().unwrap_or("mysql"));
             let entries = convert_mybatis_logs(log, dialect);
             Ok(json!({ "entries": entries }).to_string())
+        }
+
+        "execute_mybatis_sql" => {
+            let proj = proj_opt
+                .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+            let executed_sql = if let Some(raw_sql) = args["sql"].as_str()
+                && !raw_sql.trim().is_empty()
+            {
+                raw_sql.trim().to_owned()
+            } else {
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let all_xmls = model.all_xmls();
+                let res = if let Some(snippet) = args["xmlSnippet"].as_str()
+                    && !snippet.trim().is_empty()
+                {
+                    evaluate_dynamic_sql(snippet, &params, None, &all_xmls)
+                } else {
+                    let ns = args["namespace"].as_str().ok_or_else(|| {
+                        Error::Invalid(
+                            "Provide `sql`, `xmlSnippet`, or `namespace` + `statementId`".into(),
+                        )
+                    })?;
+                    let stmt_id = args["statementId"]
+                        .as_str()
+                        .ok_or_else(|| Error::Invalid("Provide `statementId`".into()))?;
+                    let xml = all_xmls
+                        .iter()
+                        .find(|x| x.namespace == ns || x.namespace.ends_with(&format!(".{ns}")))
+                        .ok_or_else(|| Error::NotFound(format!("XML namespace `{ns}` not found")))?;
+                    let stmt = xml
+                        .statements
+                        .iter()
+                        .find(|s| s.id == stmt_id)
+                        .ok_or_else(|| {
+                            Error::NotFound(format!("Statement `{stmt_id}` not found in `{ns}`"))
+                        })?;
+                    evaluate_dynamic_sql(&stmt.raw_body, &params, Some(xml), &all_xmls)
+                };
+                res.executable_sql
+            };
+
+            let source_id = if let Some(sid) = args["sourceId"].as_str().filter(|s| !s.trim().is_empty()) {
+                sid.trim().to_owned()
+            } else {
+                let sources = list_connected_sources(&proj)?;
+                match sources.len() {
+                    0 => {
+                        return Err(Error::Invalid(
+                            "No connected data source in OpenIDEA Database tool window.".into(),
+                        ));
+                    }
+                    1 => sources[0].source_id.clone(),
+                    _ => {
+                        return Err(Error::Invalid(
+                            "Multiple connected data sources active; pass `sourceId` explicitly."
+                                .into(),
+                        ));
+                    }
+                }
+            };
+
+            let max_rows = args["maxRows"].as_u64().map(|n| n as u32);
+            let result = execute_database_sql(&proj, &source_id, &executed_sql, max_rows)?;
+            Ok(json!({
+                "sourceId": source_id,
+                "executedSql": executed_sql,
+                "columns": result.columns,
+                "rows": result.rows,
+                "affected": result.affected,
+                "hasMore": result.has_more,
+                "elapsedMs": result.elapsed_ms,
+            })
+            .to_string())
         }
 
         _ => Err(Error::NotFound(tool.to_owned())),

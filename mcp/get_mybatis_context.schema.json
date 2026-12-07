@@ -12,6 +12,10 @@
     "includeStatements": {
       "type": "boolean",
       "description": "Include statement summaries and parameter lists (default true)."
+    },
+    "syncLiveDatabase": {
+      "type": "boolean",
+      "description": "Discover and merge schemas/tables from already connected OpenIDEA Database sources (default false)."
     }
   },
   "additionalProperties": false

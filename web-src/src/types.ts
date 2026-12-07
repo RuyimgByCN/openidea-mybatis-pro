@@ -88,9 +88,31 @@ export interface TemplateDto {
   body: string;
 }
 
+export interface ConnectedDataSourceDto {
+  sourceId: string;
+  name: string;
+  driver: string;
+  database?: string | null;
+}
+
+export interface DatabaseTableSummaryDto {
+  name: string;
+  kind: string;
+  comment?: string | null;
+}
+
+export interface QueryResultDto {
+  columns: Array<{ name: string; typeName: string }>;
+  rows: Array<Array<string | null>>;
+  affected?: number | null;
+  hasMore: boolean;
+  elapsedMs: number;
+}
+
 export interface ProjectSnapshot {
   root: string;
   detectedFrameworks: string[];
+  connectedSources: ConnectedDataSourceDto[];
   mappers: MapperDto[];
   xmlMappers: XmlMapperDto[];
   entities: EntityDto[];
@@ -128,6 +150,9 @@ export interface ParsedSqlLogDto {
 export const DEMO_SNAPSHOT: ProjectSnapshot = {
   root: "/demo-project",
   detectedFrameworks: ["mybatis-plus"],
+  connectedSources: [
+    { sourceId: "mysql:demo", name: "Demo MySQL", driver: "mysql", database: "demo_db" },
+  ],
   mappers: [
     {
       fqn: "com.example.mapper.SysUserMapper",

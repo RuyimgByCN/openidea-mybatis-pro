@@ -238,3 +238,66 @@ html, body, #root {
   font-size: 12px;
   z-index: 50;
 }
+
+.mb-db-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--mb-border);
+  border-radius: 5px;
+  background: var(--mb-bg);
+}
+
+.mb-table-wrap {
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--mb-border);
+  border-radius: 4px;
+}
+
+.mb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mb-font-mono);
+  font-size: 11px;
+}
+
+.mb-table th, .mb-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--mb-border);
+  border-right: 1px solid var(--mb-border);
+  text-align: left;
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mb-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--mb-bg-elevated);
+  color: var(--mb-fg-strong);
+  font-weight: 600;
+}
+
+.mb-col-type {
+  color: var(--mb-fg-muted);
+  font-weight: 400;
+}
+
+.mb-null {
+  color: var(--mb-fg-muted);
+  font-style: italic;
+}
+
+.mb-error-box {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--mb-danger);
+  background: rgba(247, 84, 100, 0.1);
+  color: var(--mb-danger);
+  font-size: 12px;
+}

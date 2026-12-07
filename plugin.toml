@@ -1,15 +1,15 @@
 id = "ruyimg.mybatis-pro"
 name = "MyBatisCodeHelperPro"
-version = "0.5.8"
+version = "0.6.0"
 description = "Full-featured MyBatis & MyBatis-Plus productivity suite for OpenIDEA: bidirectional Java/Kotlin Mapper ↔ XML navigation, Find Usages & Rename, dynamic method-name-to-SQL completion & generation, XML/OGNL/#{} completion & inspections, incremental CRUD & multi-layer code generator, Java Entity → DDL, SQL → ResultMap/Code, JOIN builder, TestCase & mock data generator, MyBatis SQL Log → executable SQL, console highlighting, optional pure-Java SQL capture agent, MCP tools, and AI Skills/Prompts."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-mybatis-pro"
 license = "Apache-2.0"
-change-notes = "0.5.8 — Fix `timed out after 500ms` / 0.9s crash loop on large repositories by removing synchronous full-project `scan_project` from editor providers, adding O(1) counterpart hydration, tightening provider relevance filtering, replacing O(N) model clones with incremental path indexes, and moving `scan_project` task upgrades before Phase 1.\n0.5.7 — Fix P1 panic when indexing XML files with non-ASCII names (boundary-safe `starts_with_ascii_ci` on bytes), and harden UTF-8 char-boundary handling across XML formatter, method-name SQL generator, OGNL extractor, DDL parser, and CRUD codegen.\n0.5.6 — Support 100,000-file repositories with zero-allocation navigation classification, host `search_text` precision project scanning, single-pass UTF-8-safe XML/diagnostics/OGNL parsing, and version-gated O(1) lookup caching.\n0.5.5 — Fix OpenIDEA navigation `invalid navigation anchors` (direct markerIcons keys without invalid aliases + UTF-16 range/limit sanitizer), fix UTF-8 BOM & multi-byte char-boundary crashes in Java/Kotlin parsing, bound background WASM cache and slim panel snapshot DTOs below the 256 MiB host limit on large monorepos, and narrow `documentIndexers.extensions` to `[\"java\", \"kt\", \"xml\"]`."
+change-notes = "0.6.0 — Built for OpenIDEA v0.1.58 (API 1.21): live Database schema/query integration (`connected-sources`, `list-schemas`, `list-tables`, `execute-query`, `open-console`, `open-table-data`), Database Explorer context menus (`database.source.context`, `database.schema.context`, `database.table.context`, `database.column.context`), live `run.output` SQL log streaming, `CompletionResolveProvider`, `RenameProvider`, `SelectionRanges` & `SignatureHelp`, and clickable SQL/Mapper console log links.\n0.5.8 — Fix `timed out after 500ms` / 0.9s crash loop on large repositories by removing synchronous full-project `scan_project` from editor providers, adding O(1) counterpart hydration, tightening provider relevance filtering, replacing O(N) model clones with incremental path indexes, and moving `scan_project` task upgrades before Phase 1.\n0.5.7 — Fix P1 panic when indexing XML files with non-ASCII names (boundary-safe `starts_with_ascii_ci` on bytes), and harden UTF-8 char-boundary handling across XML formatter, method-name SQL generator, OGNL extractor, DDL parser, and CRUD codegen.\n0.5.6 — Support 100,000-file repositories with zero-allocation navigation classification, host `search_text` precision project scanning, single-pass UTF-8-safe XML/diagnostics/OGNL parsing, and version-gated O(1) lookup caching.\n0.5.5 — Fix OpenIDEA navigation `invalid navigation anchors` (direct markerIcons keys without invalid aliases + UTF-16 range/limit sanitizer), fix UTF-8 BOM & multi-byte char-boundary crashes in Java/Kotlin parsing, bound background WASM cache and slim panel snapshot DTOs below the 256 MiB host limit on large monorepos, and narrow `documentIndexers.extensions` to `[\"java\", \"kt\", \"xml\"]`."
 categories = ["frameworks", "tools"]
 icon = "icons/mybatis.svg"
 icon-dark = "icons/mybatis_dark.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:mybatis-pro",
@@ -37,6 +37,10 @@ optional = [
   "clipboard.read",
   "build.read",
   "database.sources",
+  "database.schema",
+  "database.query",
+  "code.semantics",
+  "run.output",
   "net:127.0.0.1",
   "net:localhost",
 ]
@@ -52,6 +56,10 @@ optional = [
 "clipboard.read" = "Reads copied MyBatis console logs on demand when converting logs to executable SQL."
 "build.read" = "Detects MyBatis, MyBatis-Plus, MyBatis-Flex, TkMapper, and JDBC driver dependencies in Maven/Gradle."
 "database.sources" = "Syncs detected Spring/MyBatis datasource settings into OpenIDEA's Database tool window."
+"database.schema" = "Discovers connected data sources, schemas, and table/column/foreign-key metadata for completion, inspections, and code generation."
+"database.query" = "Executes evaluated dynamic MyBatis SQL or restored log SQL against an already connected project data source."
+"code.semantics" = "Queries language server type definitions, hover signatures, and external JAR symbols (jdt://) to enrich MyBatis entity resolution, hover, and completion docs."
+"run.output" = "Streams Run/Debug console output live to automatically capture and restore MyBatis Preparing/Parameters SQL logs."
 "net:127.0.0.1" = "Polls the optional local Java SQL capture agent on loopback 127.0.0.1."
 "net:localhost" = "Polls the optional local Java SQL capture agent on localhost."
 
@@ -97,11 +105,13 @@ kinds = [
   "hover",
   "inlay-hints",
   "diagnostics",
+  "signature-help",
   "implementation",
   "gutter-actions",
   "code-lenses",
   "injections",
   "document-links",
+  "rename",
 ]
 languages = ["java", "kotlin"]
 
@@ -114,6 +124,8 @@ kinds = [
   "hover",
   "inlay-hints",
   "diagnostics",
+  "signature-help",
+  "selection-ranges",
   "implementation",
   "type-definition",
   "gutter-actions",
@@ -124,6 +136,7 @@ kinds = [
   "document-symbols",
   "folding",
   "document-highlights",
+  "rename",
 ]
 languages = ["xml"]
 
@@ -194,6 +207,13 @@ name = "convert_mybatis_log"
 description = "Parse MyBatis Preparing/Parameters console logs and restore executable formatted SQL."
 inputSchema = "mcp/convert_mybatis_log.schema.json"
 readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "execute_mybatis_sql"
+description = "Evaluate a MyBatis XML statement/snippet (or run direct SQL) against an already connected OpenIDEA Database data source."
+inputSchema = "mcp/execute_mybatis_sql.schema.json"
+readOnly = false
 destructive = false
 
 # --- Agent Skills ---
@@ -295,6 +315,32 @@ title = "MyBatis: Sync Datasource to Database Tool Window"
 category = "MyBatisCodeHelperPro › Database"
 
 [[contributes.commands]]
+id = "sync-database-schemas"
+title = "MyBatis: Sync Connected Database Schemas"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "generate-crud-from-db-table"
+title = "MyBatis: Generate CRUD from Database Table"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "import-db-table-schema"
+title = "MyBatis: Import Table Schema into MyBatis Index"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "sync-entity-with-db"
+title = "MyBatis: Sync Entity with Live DB Table"
+category = "MyBatisCodeHelperPro › Database"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.commands]]
+id = "generate-crud-from-sql-file"
+title = "MyBatis: Generate CRUD from SQL DDL File"
+category = "MyBatisCodeHelperPro › Generate"
+
+[[contributes.commands]]
 id = "toggle-console-highlight"
 title = "MyBatis: Toggle SQL Log Console Highlighting"
 category = "MyBatisCodeHelperPro › SQL Log"
@@ -314,6 +360,51 @@ category = "MyBatisCodeHelperPro"
 id = "jump-to-counterpart"
 title = "MyBatis: Jump Between Mapper and XML"
 category = "MyBatisCodeHelperPro"
+
+[[contributes.commands]]
+id = "console-link-restore-sql"
+title = "MyBatis: Restore Clicked Console SQL"
+category = "MyBatisCodeHelperPro › SQL Log"
+
+[[contributes.commands]]
+id = "console-link-jump-statement"
+title = "MyBatis: Jump to Mapper Statement from Console"
+category = "MyBatisCodeHelperPro › SQL Log"
+
+[[contributes.commands]]
+id = "sync-db-source-schemas"
+title = "MyBatis: Sync Schemas from Data Source"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "open-db-console-for-source"
+title = "MyBatis: Open Query Console"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "sync-db-schema-tables"
+title = "MyBatis: Sync Tables from Schema"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "open-db-console-for-schema"
+title = "MyBatis: Open Schema Query Console"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "open-db-table-data"
+title = "MyBatis: Open Table Data"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "open-db-console-for-table"
+title = "MyBatis: Query Table in Console"
+category = "MyBatisCodeHelperPro › Database"
+
+[[contributes.commands]]
+id = "copy-db-column-result-mapping"
+title = "MyBatis: Copy Column <result> Mapping"
+category = "MyBatisCodeHelperPro › Database"
 
 # --- Menus ---
 
@@ -336,6 +427,55 @@ command = "sql-to-mybatis"
 [[contributes.menus]]
 menu = "tools"
 command = "sync-datasource"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sync-database-schemas"
+
+[[contributes.menus]]
+menu = "database.source.context"
+command = "sync-db-source-schemas"
+when = "databaseObjectKind == source"
+
+[[contributes.menus]]
+menu = "database.source.context"
+command = "open-db-console-for-source"
+when = "databaseObjectKind == source"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "sync-db-schema-tables"
+when = "databaseObjectKind == schema || databaseObjectKind == database"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "open-db-console-for-schema"
+when = "databaseObjectKind == schema || databaseObjectKind == database"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "generate-crud-from-db-table"
+when = "databaseObjectKind == table"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "import-db-table-schema"
+when = "databaseObjectKind == table || databaseObjectKind == view || databaseObjectKind == materializedView"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "open-db-table-data"
+when = "databaseObjectKind == table || databaseObjectKind == view || databaseObjectKind == materializedView"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "open-db-console-for-table"
+when = "databaseObjectKind == table || databaseObjectKind == view || databaseObjectKind == materializedView"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "copy-db-column-result-mapping"
+when = "databaseObjectKind == column"
 
 [[contributes.menus]]
 menu = "tools"
@@ -396,6 +536,51 @@ submenu = "MyBatisCodeHelperPro"
 menu = "editor.context"
 command = "convert-clipboard-log"
 submenu = "MyBatisCodeHelperPro"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "sync-entity-with-db"
+submenu = "MyBatisCodeHelperPro"
+when = "editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.title"
+command = "jump-to-counterpart"
+when = "editorLang == java || editorLang == kotlin || editorLang == xml"
+
+[[contributes.menus]]
+menu = "editor.title"
+command = "format-mapper-xml"
+when = "editorLang == xml"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "generate-crud-from-sql-file"
+submenu = "MyBatisCodeHelperPro"
+when = "resourceExtname == .sql && !resourceIsDir"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "sync-entity-with-db"
+submenu = "MyBatisCodeHelperPro"
+when = "(resourceExtname == .java || resourceExtname == .kt) && !resourceIsDir"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "jump-to-counterpart"
+submenu = "MyBatisCodeHelperPro"
+when = "(resourceExtname == .java || resourceExtname == .kt || resourceExtname == .xml) && !resourceIsDir"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "format-mapper-xml"
+submenu = "MyBatisCodeHelperPro"
+when = "resourceExtname == .xml && !resourceIsDir"
+
+[[contributes.menus]]
+menu = "openIn"
+command = "jump-to-counterpart"
+when = "(resourceExtname == .java || resourceExtname == .kt || resourceExtname == .xml) && !resourceIsDir"
 
 # --- Keymaps ---
 

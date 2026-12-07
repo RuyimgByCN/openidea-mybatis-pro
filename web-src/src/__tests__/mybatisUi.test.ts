@@ -30,5 +30,85 @@ describe("MyBatisCodeHelperPro WebView", () => {
     expect(res.ok).toBe(1);
     expect(sent.length).toBe(1);
     expect(DEMO_SNAPSHOT.mappers.length).toBe(1);
+    expect(DEMO_SNAPSHOT.connectedSources.length).toBe(1);
+  });
+
+  it("supports live DB sync and executeSql RPC roundtrips", async () => {
+    let listener: ((raw: string) => void) | null = null;
+    const methods: string[] = [];
+    const client = new BridgeClient({
+      postMessage: (text) => {
+        const parsed = JSON.parse(text);
+        if (parsed.op === "rpc") {
+          methods.push(parsed.method);
+          const data =
+            parsed.method === "executeSql"
+              ? {
+                  columns: [{ name: "id", typeName: "BIGINT" }],
+                  rows: [["1"]],
+                  affected: null,
+                  hasMore: false,
+                  elapsedMs: 2,
+                }
+              : { syncedCount: 1, sourcesScanned: 1, schemasScanned: 1, truncated: false, snapshot: DEMO_SNAPSHOT };
+          listener?.(JSON.stringify({ op: "rpc-result", id: parsed.id, ok: true, data }));
+        }
+      },
+      onMessage: (fn) => {
+        listener = fn;
+      },
+    });
+    const syncRes = await client.rpc<{ syncedCount: number }>("syncLiveSchemas", { sourceId: "mysql:demo" });
+    expect(syncRes.syncedCount).toBe(1);
+    const execRes = await client.rpc<{ rows: Array<Array<string | null>> }>("executeSql", {
+      sourceId: "mysql:demo",
+      sql: "SELECT 1",
+    });
+    expect(execRes.rows[0][0]).toBe("1");
+    expect(methods).toEqual(["syncLiveSchemas", "executeSql"]);
+  });
+
+  it("supports live console logs and openInDbConsole RPC roundtrips", async () => {
+    let listener: ((raw: string) => void) | null = null;
+    const methods: string[] = [];
+    const client = new BridgeClient({
+      postMessage: (text) => {
+        const parsed = JSON.parse(text);
+        if (parsed.op === "rpc") {
+          methods.push(parsed.method);
+          const data =
+            parsed.method === "getLiveConsoleLogs"
+              ? {
+                  entries: [
+                    {
+                      preparing: "SELECT 1 FROM sys_user WHERE id = ?",
+                      rawParameters: "1(Long)",
+                      parsedParams: ["1"],
+                      executableSql: "SELECT 1 FROM sys_user WHERE id = 1",
+                      formattedSql: "SELECT 1 FROM sys_user WHERE id = 1",
+                      totalRows: 1,
+                    },
+                  ],
+                  runCount: 1,
+                }
+              : { opened: true, sourceId: "mysql:demo" };
+          listener?.(JSON.stringify({ op: "rpc-result", id: parsed.id, ok: true, data }));
+        }
+      },
+      onMessage: (fn) => {
+        listener = fn;
+      },
+    });
+    const logs = await client.rpc<{ entries: Array<{ executableSql: string }> }>(
+      "getLiveConsoleLogs",
+      { dialect: "mysql" },
+    );
+    expect(logs.entries[0].executableSql).toContain("id = 1");
+    const opened = await client.rpc<{ opened: boolean }>("openInDbConsole", {
+      sourceId: "mysql:demo",
+      sql: logs.entries[0].executableSql,
+    });
+    expect(opened.opened).toBe(true);
+    expect(methods).toEqual(["getLiveConsoleLogs", "openInDbConsole"]);
   });
 });

@@ -35,6 +35,9 @@ Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.5.0`, `engines.ope
 | `project.write` | Optional (High risk) | Writes generated Entity, Mapper, XML, Service, Controller, TestCase, DDL, or exported AI Skill files only when explicitly triggered by the user. |
 | `net:127.0.0.1`, `net:localhost` | Optional | Connects strictly to the local loopback HTTP server started by the optional SQL capture agent on ports `47491-47498`. No external network traffic is sent. |
 | `database.sources` | Optional | Syncs detected `spring.datasource.*` settings into OpenIDEA's Database tool window on user demand. |
+| `database.schema` | Optional | Discovers connected data sources, schemas, and table/column/foreign-key metadata for completion, inspections, and code generation. |
+| `database.query` | Optional (High risk) | Executes evaluated dynamic MyBatis SQL or restored log SQL against an already connected project data source when explicitly triggered by the user. |
+| `run.output` | Optional | Streams Run/Debug console output live to automatically capture and restore MyBatis Preparing/Parameters SQL logs. |
 | `clipboard`, `clipboard.read` | Required / Optional | Copies generated SQL/DDL/code to clipboard and reads copied SQL logs when requested. |
 | `project.read`, `editor.read`, `editor.write`, `storage`, `events`, `build.read` | Required / Optional | Indexes Java/Kotlin/XML/SQL/Spring files, provides completions/inspections/quick fixes, persists custom templates/pasted DDL, and detects MyBatis libraries from Maven/Gradle. |
 

@@ -127,7 +127,7 @@ fn sql_references_any_table(sql: &str, tables: &[String]) -> bool {
     tables.iter().any(|t| tokens.iter().any(|tok| tok == t))
 }
 
-fn extract_preparing_line(line: &str) -> Option<String> {
+pub fn extract_preparing_line(line: &str) -> Option<String> {
     for marker in ["==>  Preparing:", "==> Preparing:", "Preparing:"] {
         if let Some(idx) = line.find(marker) {
             return Some(line[idx + marker.len()..].trim().to_owned());

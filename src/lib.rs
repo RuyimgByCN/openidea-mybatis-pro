@@ -22,17 +22,20 @@ use crate::codegen::{
     generate_mock_inserts, generate_or_merge_shared_test_config, merge_incremental_entity,
     merge_incremental_xml, render_client_ai_skill, render_template, sql_to_mybatis,
 };
-use crate::console_rules::mybatis_console_rules;
+use crate::console_rules::{mybatis_console_link_rules, mybatis_console_rules};
 use crate::diagnostics::{inspect_project, to_host_diagnostics};
 use crate::dynamic_sql::evaluate_dynamic_sql;
 use crate::index::{
     ProjectCache, build_document_index_edges, detect_language_from_path,
     hydrate_direct_counterpart, is_provider_relevant, scan_project, should_index_path,
 };
-use crate::log_to_sql::{convert_mybatis_logs, convert_mybatis_logs_filtered, summarize_sql_logs};
+use crate::log_to_sql::{
+    ParsedSqlLogEntry, convert_mybatis_logs, convert_mybatis_logs_filtered, extract_preparing_line,
+    summarize_sql_logs,
+};
 use crate::method_name_sql::generate_sql_from_method_name;
 use crate::model::{DdlTable, MyBatisFramework, MyBatisProjectModel, SqlDialect};
-use crate::parser_ddl::parse_ddl_tables;
+use crate::parser_ddl::{parse_ddl_tables, parse_sql_type_str, sql_type_to_java};
 use crate::parser_java::{
     add_param_annotations_edit, annotation_to_xml_edit, insert_sql_annotation_edit,
     parse_jvm_source,
@@ -42,11 +45,18 @@ use crate::providers::{
     provide_code_actions, provide_code_lenses, provide_completion_list, provide_definition,
     provide_document_highlights, provide_document_links, provide_document_symbols,
     provide_file_actions, provide_folding, provide_gutter_actions, provide_hover,
-    provide_inlay_hints, provide_injections, provide_line_markers, provide_type_definition,
-    search_statements,
+    provide_inlay_hints, provide_injections, provide_line_markers, provide_prepare_rename,
+    provide_rename, provide_resolvable_completion_list, provide_selection_ranges,
+    provide_signature_help, provide_type_definition, resolve_completion_item,
+    resolve_mybatis_code_action, search_statements,
 };
-use crate::runtime::{clear_agent_sql_logs, poll_agent_sql_logs, sync_datasource_to_openidea};
-use crate::text_util::{ident_word_at, position_contains, path_within_root};
+use crate::runtime::{
+    build_explain_sql, clear_agent_sql_logs, execute_database_sql, inspect_database_table,
+    list_connected_sources, list_database_schemas, list_database_tables, open_database_console,
+    open_database_table_data, poll_agent_sql_logs, resolve_semantic_type_summary,
+    sync_connected_database_schemas, sync_datasource_to_openidea,
+};
+use crate::text_util::{ident_word_at, path_within_root, position_contains, snake_to_camel};
 
 use openidea_plugin::diagnostics::{DiagnosticsProvider, Document as DiagnosticsDoc};
 use openidea_plugin::file_actions::{FileAction, FileActions};
@@ -55,21 +65,23 @@ use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer, Edges};
 use openidea_plugin::inlay_hints::{InlayHint, InlayHints};
 use openidea_plugin::language_features::{
     CodeLens, Document as LangDoc, DocumentLink, DocumentSymbol, FoldRange, FormatOptions,
-    GutterAction, Highlight, Injection, Injections, LanguageFeatures,
+    GutterAction, Highlight, Injection, Injections, LanguageFeatures, SignatureHelp,
 };
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, CompletionList, Document as ProviderDoc, LineMarker, Providers,
+    CodeAction, CompletionItem, CompletionList, CompletionResolveProvider,
+    Document as ProviderDoc, LineMarker, PrepareRename, Providers, RenameProvider,
+    ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    ContentDiff, ContentTab, Context, Error, Event, EventKind, Invocation, Location, McpProvider,
-    NotificationLevel, PickItem, Plugin, Position, Project, Range, StatusItem, host,
-    register_plugin,
+    ContentDiff, ContentTab, Context, DatabaseTableRef, Error, Event, EventKind, Invocation,
+    Location, McpProvider, NotificationLevel, PickItem, Plugin, Position, Project, Range,
+    RunOutputEvent, StatusItem, TextEdit, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const STORAGE_PASTED_TABLES: &str = "mybatis.pastedTables";
 const STORAGE_CUSTOM_TEMPLATES: &str = "mybatis.customTemplates";
@@ -86,14 +98,95 @@ pub struct CustomTemplate {
     pub body: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbContextTableArg {
+    source_id: String,
+    catalog: Option<String>,
+    schema: String,
+    table: String,
+    #[serde(default)]
+    driver: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbContextSourceArg {
+    source_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbContextSchemaArg {
+    source_id: String,
+    #[serde(default)]
+    catalog: Option<String>,
+    schema: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    driver: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbContextColumnArg {
+    #[serde(default)]
+    source_id: String,
+    #[serde(default)]
+    schema: String,
+    table: String,
+    column: String,
+    #[serde(default)]
+    type_name: String,
+    #[serde(default)]
+    nullable: bool,
+    #[serde(default)]
+    primary_key: bool,
+    #[serde(default)]
+    foreign_key: bool,
+    #[serde(default)]
+    driver: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveConsoleSqlEntry {
+    pub run_id: String,
+    pub config_id: Option<String>,
+    pub preparing: String,
+    pub raw_parameters: String,
+    pub parsed_params: Vec<String>,
+    pub executable_sql: String,
+    pub formatted_sql: String,
+    pub total_rows: Option<u64>,
+}
+
+const MAX_LIVE_RUNS: usize = 8;
+const MAX_LIVE_LINES_PER_RUN: usize = 400;
+const MAX_LIVE_SQL_ENTRIES: usize = 100;
+
 #[derive(Default)]
 pub struct MyBatisPlugin {
     cache: ProjectCache,
+    live_db_tables: Vec<DdlTable>,
+    live_db_tables_version: u64,
     pasted_tables: Vec<DdlTable>,
     pasted_tables_version: u64,
     custom_templates: Vec<CustomTemplate>,
     ai_prompts: Vec<CustomTemplate>,
     console_highlight_override: Option<bool>,
+    live_console_runs: BTreeMap<String, VecDeque<String>>,
+    live_console_entries: VecDeque<LiveConsoleSqlEntry>,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
     storage_loaded: bool,
@@ -281,8 +374,76 @@ impl MyBatisPlugin {
     fn sync_console_rules(&self) {
         if self.is_console_highlighting_enabled() {
             let _ = host::set_console_rules(&mybatis_console_rules());
+            let _ = host::set_console_links(&mybatis_console_link_rules());
         } else {
             let _ = host::set_console_rules(&[]);
+            let _ = host::set_console_links(&[]);
+        }
+    }
+
+    fn capture_run_output_chunk(&mut self, ev: RunOutputEvent) {
+        let run_id = if ev.run_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            ev.run_id.clone()
+        };
+        if !self.live_console_runs.contains_key(&run_id)
+            && self.live_console_runs.len() >= MAX_LIVE_RUNS
+            && let Some(oldest) = self.live_console_runs.keys().next().cloned()
+        {
+            self.live_console_runs.remove(&oldest);
+        }
+        let buf = self.live_console_runs.entry(run_id.clone()).or_default();
+        let mut saw_mybatis_line = false;
+        for line in ev.text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if buf.len() >= MAX_LIVE_LINES_PER_RUN {
+                buf.pop_front();
+            }
+            buf.push_back(line.to_owned());
+            if trimmed.contains("Preparing:")
+                || trimmed.contains("Parameters:")
+                || trimmed.contains("Total:")
+                || trimmed.contains("Updates:")
+            {
+                saw_mybatis_line = true;
+            }
+        }
+        if !saw_mybatis_line {
+            return;
+        }
+        let joined = buf.iter().cloned().collect::<Vec<_>>().join("\n");
+        let parsed = convert_mybatis_logs(&joined, SqlDialect::MySql);
+        for item in parsed {
+            if item.raw_parameters.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.live_console_entries.iter_mut().rfind(|e| {
+                e.run_id == run_id
+                    && e.preparing == item.preparing
+                    && e.raw_parameters == item.raw_parameters
+            }) {
+                if existing.total_rows.is_none() && item.total_rows.is_some() {
+                    existing.total_rows = item.total_rows;
+                }
+                continue;
+            }
+            if self.live_console_entries.len() >= MAX_LIVE_SQL_ENTRIES {
+                self.live_console_entries.pop_front();
+            }
+            self.live_console_entries.push_back(LiveConsoleSqlEntry {
+                run_id: run_id.clone(),
+                config_id: ev.config_id.clone(),
+                preparing: item.preparing,
+                raw_parameters: item.raw_parameters,
+                parsed_params: item.parsed_params,
+                executable_sql: item.executable_sql,
+                formatted_sql: item.formatted_sql,
+                total_rows: item.total_rows,
+            });
         }
     }
 
@@ -336,6 +497,16 @@ impl MyBatisPlugin {
 
     fn sync_pasted_tables_into_model(&mut self, root: &str) {
         let model = self.cache.get_or_init(root);
+        if model.synced_live_db_version != self.live_db_tables_version {
+            model.live_db_tables.clear();
+            for t in &self.live_db_tables {
+                model
+                    .live_db_tables
+                    .insert(t.name.to_ascii_lowercase(), t.clone());
+            }
+            model.synced_live_db_version = self.live_db_tables_version;
+            model.lookup_dirty = true;
+        }
         if model.synced_pasted_version != self.pasted_tables_version {
             model.pasted_tables.clear();
             for t in &self.pasted_tables {
@@ -345,6 +516,46 @@ impl MyBatisPlugin {
             }
             model.synced_pasted_version = self.pasted_tables_version;
             model.lookup_dirty = true;
+        }
+    }
+
+    fn upsert_live_db_tables(&mut self, root: &str, tables: Vec<DdlTable>) {
+        if tables.is_empty() {
+            return;
+        }
+        for t in tables {
+            self.live_db_tables
+                .retain(|existing| !existing.name.eq_ignore_ascii_case(&t.name));
+            self.live_db_tables.push(t);
+        }
+        self.live_db_tables_version = self.live_db_tables_version.wrapping_add(1);
+        self.sync_pasted_tables_into_model(root);
+    }
+
+    fn project_for_root(&self, root: &str) -> Option<Project> {
+        host::projects()
+            .ok()?
+            .into_iter()
+            .find(|p| p.root().ok().as_deref() == Some(root))
+    }
+
+    fn resolve_source_id_for_query(
+        &self,
+        proj: &Project,
+        explicit_source_id: Option<&str>,
+    ) -> Result<String, Error> {
+        if let Some(sid) = explicit_source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(sid.to_owned());
+        }
+        let sources = list_connected_sources(proj)?;
+        match sources.len() {
+            0 => Err(Error::Invalid(
+                "No connected data source in OpenIDEA Database tool window. Connect a data source first.".into(),
+            )),
+            1 => Ok(sources[0].source_id.clone()),
+            _ => Err(Error::Invalid(
+                "Multiple connected data sources found; select a target `sourceId` first.".into(),
+            )),
         }
     }
 
@@ -533,12 +744,17 @@ impl MyBatisPlugin {
 
         let config = model.merged_config.sanitized();
         let detected_frameworks = model.detected_frameworks.clone();
+        let connected_sources = self
+            .project_for_root(root)
+            .and_then(|p| list_connected_sources(&p).ok())
+            .unwrap_or_default();
 
         let mcp_stdio = host::mcp_stdio_command();
 
         json!({
             "root": root,
             "detectedFrameworks": detected_frameworks,
+            "connectedSources": connected_sources,
             "mappers": mappers,
             "xmlMappers": xmls,
             "entities": entities,
@@ -1079,6 +1295,287 @@ impl MyBatisPlugin {
                 Ok(json!({ "id": ds_id }))
             }
 
+            "listConnectedSources" => {
+                let Some(proj) = self.resolve_project(Some(ctx)) else {
+                    return Ok(json!({ "sources": [] }));
+                };
+                match list_connected_sources(&proj) {
+                    Ok(sources) => Ok(json!({ "sources": sources })),
+                    Err(Error::Denied(msg)) => Ok(json!({
+                        "sources": [],
+                        "denied": true,
+                        "message": msg,
+                    })),
+                    Err(e) => Err(e),
+                }
+            }
+
+            "listDatabaseSchemas" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id = params["sourceId"]
+                    .as_str()
+                    .ok_or_else(|| Error::Invalid("Missing `sourceId`".into()))?;
+                let schemas = list_database_schemas(&proj, source_id)?;
+                Ok(json!({ "schemas": schemas }))
+            }
+
+            "listDatabaseTables" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id = params["sourceId"]
+                    .as_str()
+                    .ok_or_else(|| Error::Invalid("Missing `sourceId`".into()))?;
+                let schema = params["schema"].as_str().unwrap_or("");
+                let tables = list_database_tables(&proj, source_id, schema)?;
+                Ok(json!({ "tables": tables }))
+            }
+
+            "syncLiveSchemas" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id = params["sourceId"].as_str();
+                let schema = params["schema"].as_str();
+                let table_names: Option<Vec<String>> = params
+                    .get("tableNames")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    });
+                let max_tables = params["maxTables"].as_u64().unwrap_or(100) as usize;
+                let report = sync_connected_database_schemas(
+                    &proj,
+                    source_id,
+                    schema,
+                    table_names.as_deref(),
+                    max_tables,
+                )?;
+                let synced_count = report.tables.len();
+                self.upsert_live_db_tables(&root, report.tables);
+                Ok(json!({
+                    "syncedCount": synced_count,
+                    "sourcesScanned": report.sources_scanned,
+                    "schemasScanned": report.schemas_scanned,
+                    "truncated": report.truncated,
+                    "snapshot": self.build_snapshot(&root),
+                }))
+            }
+
+            "executeSql" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let raw_sql = params["sql"]
+                    .as_str()
+                    .ok_or_else(|| Error::Invalid("Missing `sql`".into()))?;
+                let source_id =
+                    self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let explain = params["explain"].as_bool().unwrap_or(false);
+                let final_sql = if explain {
+                    let driver = list_connected_sources(&proj)
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|s| s.source_id == source_id)
+                                .map(|s| s.driver)
+                        })
+                        .unwrap_or_else(|| "mysql".into());
+                    build_explain_sql(raw_sql, &driver)
+                } else {
+                    raw_sql.trim().to_owned()
+                };
+                let max_rows = params["maxRows"].as_u64().map(|n| n as u32);
+                let result = execute_database_sql(&proj, &source_id, &final_sql, max_rows)?;
+                let mut val = serde_json::to_value(result).unwrap_or(Value::Null);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("executedSql".into(), json!(final_sql));
+                }
+                Ok(val)
+            }
+
+            "sendToOutput" => {
+                let channel = params["channel"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("MyBatis SQL Log");
+                let text = params["text"].as_str().unwrap_or("");
+                if params["clear"].as_bool().unwrap_or(true) {
+                    let _ = host::output_clear(channel);
+                }
+                host::output_append(channel, text)?;
+                let _ = host::output_reveal(channel);
+                Ok(json!({ "channel": channel, "sent": true }))
+            }
+
+            "syncEntityWithDb" => {
+                let ename = params["entityName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Invalid("Missing `entityName`".into()))?;
+                let dialect = SqlDialect::from_str_loose(
+                    params["dialect"].as_str().unwrap_or("mysql"),
+                );
+                let proj_opt = self.resolve_project(Some(ctx));
+                let model = self.cache.get_or_init(&root);
+                let entity = model
+                    .resolve_entity(ename)
+                    .ok_or_else(|| Error::NotFound(format!("Entity `{ename}` not found")))?;
+                let target_table_name = params["tableName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&entity.table_name);
+                let table = model.resolve_table(target_table_name).ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "Table `{target_table_name}` not found (sync Live DB schemas or import DDL first)"
+                    ))
+                })?;
+
+                let existing_src = proj_opt
+                    .as_ref()
+                    .and_then(|p| p.read_file(&entity.path).ok())
+                    .or_else(|| model.raw_source_for(&entity.path).map(str::to_owned))
+                    .unwrap_or_default();
+                let merged_entity = if existing_src.is_empty() {
+                    String::new()
+                } else {
+                    merge_incremental_entity(&existing_src, &table)
+                };
+                let alter_ddl = entity_diff_alter_ddl(&entity, &table, dialect);
+
+                let missing_in_entity: Vec<String> = table
+                    .columns
+                    .iter()
+                    .filter(|col| {
+                        !entity.fields.iter().any(|f| {
+                            f.column_name.eq_ignore_ascii_case(&col.name)
+                                || f.name.eq_ignore_ascii_case(&col.java_field)
+                        })
+                    })
+                    .map(|col| format!("{} ({})", col.name, col.java_type))
+                    .collect();
+                let missing_in_db: Vec<String> = entity
+                    .fields
+                    .iter()
+                    .filter(|f| f.exist)
+                    .filter(|f| {
+                        !table.columns.iter().any(|col| {
+                            col.name.eq_ignore_ascii_case(&f.column_name)
+                                || col.name.eq_ignore_ascii_case(&f.name)
+                        })
+                    })
+                    .map(|f| format!("{} -> {}", f.name, f.column_name))
+                    .collect();
+
+                if params["openDiff"].as_bool().unwrap_or(false) && !merged_entity.is_empty() {
+                    let _ = host::open_diff(
+                        &ContentDiff {
+                            title: Some(format!("{} ↔ DB `{}`", entity.simple_name, table.name)),
+                            left: existing_src,
+                            right: merged_entity.clone(),
+                            left_label: Some("Current Entity".into()),
+                            right_label: Some("Merged with DB Schema".into()),
+                        },
+                        Some(&entity.path),
+                    );
+                }
+
+                Ok(json!({
+                    "entityPath": entity.path,
+                    "entityName": entity.simple_name,
+                    "tableName": table.name,
+                    "tableSource": table.source,
+                    "missingInEntity": missing_in_entity,
+                    "missingInDb": missing_in_db,
+                    "mergedEntity": merged_entity,
+                    "alterDdl": alter_ddl,
+                }))
+            }
+
+            "getLiveConsoleLogs" => {
+                let dialect = SqlDialect::from_str_loose(
+                    params["dialect"].as_str().unwrap_or("mysql"),
+                );
+                let ignored: Vec<String> = params["ignoredTables"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let mut entries = Vec::new();
+                for e in self.live_console_entries.iter().rev() {
+                    let raw = format!(
+                        "==>  Preparing: {}\n==> Parameters: {}",
+                        e.preparing, e.raw_parameters
+                    );
+                    if let Some(mut conv) =
+                        convert_mybatis_logs_filtered(&raw, dialect, &ignored).into_iter().next()
+                    {
+                        conv.total_rows = e.total_rows;
+                        let mut val = serde_json::to_value(&conv).unwrap_or(Value::Null);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("runId".into(), json!(e.run_id));
+                            if let Some(cid) = &e.config_id {
+                                obj.insert("configId".into(), json!(cid));
+                            }
+                        }
+                        entries.push(val);
+                    }
+                }
+                Ok(json!({
+                    "entries": entries,
+                    "runCount": self.live_console_runs.len(),
+                }))
+            }
+
+            "clearLiveConsoleLogs" => {
+                self.live_console_runs.clear();
+                self.live_console_entries.clear();
+                Ok(json!({ "cleared": true }))
+            }
+
+            "openInDbConsole" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id =
+                    self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let sql = params["sql"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let schema = params["schema"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                open_database_console(&proj, &source_id, sql, schema)?;
+                Ok(json!({ "opened": true, "sourceId": source_id }))
+            }
+
+            "openDbTableData" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let table = params["table"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Invalid("Missing `table`".into()))?;
+                let source_id =
+                    self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let tbl_ref = DatabaseTableRef {
+                    source_id: source_id.clone(),
+                    catalog: params["catalog"].as_str().map(str::to_owned),
+                    schema: params["schema"].as_str().unwrap_or("").to_owned(),
+                    table: table.to_owned(),
+                };
+                open_database_table_data(&proj, &tbl_ref)?;
+                Ok(json!({ "opened": true, "sourceId": source_id, "table": table }))
+            }
+
             _ => Err(Error::NotFound(format!("Unknown RPC method `{method}`"))),
         }
     }
@@ -1091,6 +1588,7 @@ impl Plugin for MyBatisPlugin {
         let _ = host::subscribe(EventKind::FileSaved);
         let _ = host::subscribe(EventKind::SettingsChanged);
         let _ = host::subscribe(EventKind::EditorFocused);
+        let _ = host::subscribe(EventKind::RunOutput);
         self.sync_console_rules();
         if let Ok(projects) = host::projects()
             && let Some(first) = projects.into_iter().next()
@@ -1387,6 +1885,37 @@ impl Plugin for MyBatisPlugin {
                 Ok(None)
             }
             "format-mapper-xml" => {
+                let mode = host::setting_string("xmlFormatMode")
+                    .map(|s| crate::formatter::XmlFormatMode::from_str_loose(&s))
+                    .unwrap_or(crate::formatter::XmlFormatMode::Full);
+                let ctx_paths = parse_context_paths(arg);
+                let focused_path = ctx.editor().map(|e| e.path());
+                if let Some(target_path) = ctx_paths.first()
+                    && focused_path.as_deref() != Some(target_path.as_str())
+                {
+                    if detect_language_from_path(target_path) != "xml" {
+                        return Err(Error::Invalid("Selected file is not an XML file".into()));
+                    }
+                    let proj = self
+                        .resolve_project(Some(ctx))
+                        .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                    let text = proj.read_file(target_path)?;
+                    let edits = crate::formatter::format_mybatis_xml_with_mode(
+                        &text,
+                        None,
+                        FormatOptions {
+                            tab_size: 4,
+                            insert_spaces: true,
+                        },
+                        mode,
+                    );
+                    if let Some(edit) = edits.into_iter().next() {
+                        let updated = apply_single_edit(&text, &edit);
+                        proj.write_file(target_path, &updated)?;
+                    }
+                    return Ok(None);
+                }
+
                 let editor = ctx
                     .editor()
                     .ok_or_else(|| Error::Invalid("Focus a Mapper XML file first".into()))?;
@@ -1394,9 +1923,6 @@ impl Plugin for MyBatisPlugin {
                 if editor.language() != "xml" {
                     return Err(Error::Invalid("Active editor is not a Mapper XML file".into()));
                 }
-                let mode = host::setting_string("xmlFormatMode")
-                    .map(|s| crate::formatter::XmlFormatMode::from_str_loose(&s))
-                    .unwrap_or(crate::formatter::XmlFormatMode::Full);
                 let sel_range = editor
                     .selections()
                     .ok()
@@ -1535,6 +2061,187 @@ impl Plugin for MyBatisPlugin {
                 sync_datasource_to_openidea(&proj, &cfg)?;
                 Ok(None)
             }
+            "sync-database-schemas" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+                let report = sync_connected_database_schemas(&proj, None, None, None, 100)?;
+                let count = report.tables.len();
+                self.upsert_live_db_tables(&root, report.tables);
+                self.post_panel_init(&root);
+                host::notify(
+                    NotificationLevel::Info,
+                    "MyBatisCodeHelperPro",
+                    &if count == 0 {
+                        "No connected database tables found. Connect a data source in the Database tool window first.".into()
+                    } else {
+                        format!(
+                            "Synced {count} live table schema(s) from {} source(s).",
+                            report.sources_scanned
+                        )
+                    },
+                );
+                Ok(None)
+            }
+            "import-db-table-schema" | "generate-crud-from-db-table" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+                let raw = arg.ok_or_else(|| {
+                    Error::Invalid("Select one or more tables from the Database tool window".into())
+                })?;
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
+                let entries: Vec<DbContextTableArg> =
+                    serde_json::from_value(parsed["tables"].clone())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                if entries.is_empty() {
+                    return Err(Error::Invalid("No database tables selected".into()));
+                }
+                let mut imported = Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    let tbl_ref = DatabaseTableRef {
+                        source_id: entry.source_id.clone(),
+                        catalog: entry.catalog.clone(),
+                        schema: entry.schema.clone(),
+                        table: entry.table.clone(),
+                    };
+                    let tbl = inspect_database_table(
+                        &proj,
+                        &tbl_ref,
+                        &entry.driver,
+                        &entry.source_id,
+                    )?;
+                    imported.push(tbl);
+                }
+                let table_names: Vec<String> = imported.iter().map(|t| t.name.clone()).collect();
+                let first_name = table_names[0].clone();
+                let first_dialect = imported[0].dialect.as_str().to_owned();
+                let count = imported.len();
+                self.upsert_live_db_tables(&root, imported);
+                if id == "generate-crud-from-db-table" {
+                    self.open_panel_tab(
+                        "codegen",
+                        Some(json!({
+                            "subTab": "crud",
+                            "selectedTable": first_name,
+                            "selectedTables": table_names,
+                            "dialect": first_dialect,
+                        })),
+                        ctx,
+                    );
+                } else {
+                    self.post_panel_init(&root);
+                    host::notify(
+                        NotificationLevel::Info,
+                        "MyBatisCodeHelperPro",
+                        &format!("Imported {count} database table schema(s) into MyBatis index."),
+                    );
+                }
+                Ok(None)
+            }
+            "sync-entity-with-db" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let ctx_paths = parse_context_paths(arg);
+                let (ed_path, ed_text, ed_lang) = if let Some(p) = ctx_paths.first() {
+                    let text = proj.read_file(p)?;
+                    (p.clone(), text, detect_language_from_path(p).to_owned())
+                } else {
+                    let editor = ctx
+                        .editor()
+                        .ok_or_else(|| Error::Invalid("Focus an Entity Java/Kotlin file first".into()))?;
+                    let doc = editor.document()?;
+                    (editor.path(), doc.text, editor.language())
+                };
+                self.cache.update_file_lazy(&root, &ed_path, &ed_lang, &ed_text);
+                let model = self.cache.get_or_init(&root);
+                let entity = model
+                    .file_entities(&ed_path)
+                    .first()
+                    .cloned()
+                    .or_else(|| {
+                        let (_, entities) = parse_jvm_source(&ed_path, &ed_text, &ed_lang);
+                        entities.into_iter().next()
+                    })
+                    .ok_or_else(|| Error::Invalid("No Entity class found in target file".into()))?;
+                let tbl = model.resolve_table(&entity.table_name).ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "No live DB or DDL schema found for table `{}`; sync Live DB schemas first",
+                        entity.table_name
+                    ))
+                })?;
+                let dialect = tbl.dialect;
+                let merged = merge_incremental_entity(&ed_text, &tbl);
+                let alter_ddl = entity_diff_alter_ddl(&entity, &tbl, dialect);
+                if merged != ed_text {
+                    let _ = host::open_diff(
+                        &ContentDiff {
+                            title: Some(format!("{} ↔ DB `{}`", entity.simple_name, tbl.name)),
+                            left: ed_text,
+                            right: merged,
+                            left_label: Some("Current Entity".into()),
+                            right_label: Some("Merged DB Columns".into()),
+                        },
+                        Some(&ed_path),
+                    );
+                }
+                if !alter_ddl.trim().is_empty() && !alter_ddl.trim_start().starts_with("--") {
+                    let _ = host::output_clear("MyBatis Schema Diff");
+                    let _ = host::output_append("MyBatis Schema Diff", &format!("{alter_ddl}\n"));
+                    let _ = host::output_reveal("MyBatis Schema Diff");
+                }
+                Ok(None)
+            }
+            "generate-crud-from-sql-file" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let ctx_paths = parse_context_paths(arg);
+                let sql_path = ctx_paths
+                    .into_iter()
+                    .find(|p| detect_language_from_path(p) == "sql")
+                    .or_else(|| {
+                        ctx.editor()
+                            .filter(|e| e.language() == "sql")
+                            .map(|e| e.path())
+                    })
+                    .ok_or_else(|| Error::Invalid("Select or open a .sql DDL file first".into()))?;
+                let text = proj.read_file(&sql_path)?;
+                let parsed = parse_ddl_tables(&text, Some(&sql_path), "project-sql");
+                if parsed.is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "No CREATE TABLE statements found in `{sql_path}`"
+                    )));
+                }
+                let table_names: Vec<String> = parsed.iter().map(|t| t.name.clone()).collect();
+                let first_name = table_names[0].clone();
+                let first_dialect = parsed[0].dialect.as_str().to_owned();
+                for t in &parsed {
+                    self.pasted_tables
+                        .retain(|x| !x.name.eq_ignore_ascii_case(&t.name));
+                    self.pasted_tables.push(t.clone());
+                }
+                self.pasted_tables_version = self.pasted_tables_version.wrapping_add(1);
+                self.persist_pasted_tables();
+                self.sync_pasted_tables_into_model(&root);
+                self.open_panel_tab(
+                    "codegen",
+                    Some(json!({
+                        "subTab": "crud",
+                        "selectedTable": first_name,
+                        "selectedTables": table_names,
+                        "dialect": first_dialect,
+                    })),
+                    ctx,
+                );
+                Ok(None)
+            }
             "toggle-console-highlight" => {
                 self.ensure_storage();
                 let next = !self.is_console_highlighting_enabled();
@@ -1582,6 +2289,37 @@ impl Plugin for MyBatisPlugin {
                     host::open_location(path, line, 0)?;
                     return Ok(None);
                 }
+                let ctx_paths = parse_context_paths(arg);
+                if let Some(target_path) = ctx_paths.first()
+                    && ctx.editor().map(|e| e.path()).as_deref() != Some(target_path.as_str())
+                    && let Some(proj) = self.resolve_project(Some(ctx))
+                    && let Ok(text) = proj.read_file(target_path)
+                {
+                    let lang = detect_language_from_path(target_path).to_owned();
+                    let root = self.ensure_doc_model(target_path, &lang, &text);
+                    let model = self.cache.get_or_init(&root);
+                    let target = if lang == "xml" {
+                        model.file_xml(target_path).and_then(|x| {
+                            model
+                                .mappers_for_fqn(&x.namespace)
+                                .into_iter()
+                                .next()
+                                .map(|m| (m.path.clone(), m.line))
+                        })
+                    } else {
+                        model.file_mappers(target_path).first().and_then(|m| {
+                            model
+                                .xmls_for_namespace(&m.fqn)
+                                .into_iter()
+                                .next()
+                                .map(|x| (x.path.clone(), x.namespace_range.start.line))
+                        })
+                    };
+                    if let Some((dest_path, dest_line)) = target {
+                        host::open_location(&dest_path, dest_line, 0)?;
+                    }
+                    return Ok(None);
+                }
                 if let Some(editor) = ctx.editor()
                     && let Ok(doc) = editor.document()
                     && let Ok(sels) = editor.selections()
@@ -1603,6 +2341,250 @@ impl Plugin for MyBatisPlugin {
                 }
                 Ok(None)
             }
+            "console-link-restore-sql" => {
+                let clicked_val = arg
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or(Value::Null);
+                let matched_text = clicked_val["text"]
+                    .as_str()
+                    .or_else(|| clicked_val["line"].as_str())
+                    .or(arg)
+                    .unwrap_or("")
+                    .trim();
+                let clicked_prep = extract_preparing_line(matched_text)
+                    .unwrap_or_else(|| matched_text.to_owned());
+
+                let matched_entry = self
+                    .live_console_entries
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        !clicked_prep.is_empty()
+                            && (e.preparing == clicked_prep
+                                || e.preparing.contains(&clicked_prep)
+                                || clicked_prep.contains(&e.preparing))
+                    })
+                    .cloned();
+
+                let (raw_log, entries): (String, Vec<ParsedSqlLogEntry>) =
+                    if let Some(e) = matched_entry {
+                        let raw = format!(
+                            "==>  Preparing: {}\n==> Parameters: {}",
+                            e.preparing, e.raw_parameters
+                        );
+                        let converted = convert_mybatis_logs(&raw, SqlDialect::MySql);
+                        (raw, converted)
+                    } else if !clicked_prep.is_empty() {
+                        let raw = format!("==>  Preparing: {clicked_prep}");
+                        let converted = convert_mybatis_logs(&raw, SqlDialect::MySql);
+                        (raw, converted)
+                    } else {
+                        (String::new(), Vec::new())
+                    };
+
+                self.open_panel_tab(
+                    "sqllog",
+                    Some(json!({
+                        "rawLog": raw_log,
+                        "entries": entries,
+                        "source": "console-link",
+                    })),
+                    ctx,
+                );
+                Ok(None)
+            }
+            "console-link-jump-statement" => {
+                let clicked_val = arg
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or(Value::Null);
+                let matched_text = clicked_val["text"]
+                    .as_str()
+                    .or(arg)
+                    .unwrap_or("")
+                    .trim();
+                let (ns, stmt_id) = matched_text.rsplit_once('.').ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "Expected `<MapperFQN>.<method>` console link text, got `{matched_text}`"
+                    ))
+                })?;
+                let root = self.ensure_project_scanned(Some(ctx));
+                let model = self.cache.get_or_init(&root);
+                if let Some(xml) = model.xmls_for_namespace(ns).into_iter().next()
+                    && let Some(stmt) = xml.statements.iter().find(|s| s.id == stmt_id)
+                {
+                    host::open_location(&xml.path, stmt.id_range.start.line, stmt.id_range.start.character)?;
+                    return Ok(None);
+                }
+                if let Some(mapper) = model.mappers_for_fqn(ns).into_iter().next()
+                    && let Some(method) = mapper.methods.iter().find(|m| m.name == stmt_id)
+                {
+                    host::open_location(
+                        &mapper.path,
+                        method.name_range.start.line,
+                        method.name_range.start.character,
+                    )?;
+                    return Ok(None);
+                }
+                Err(Error::NotFound(format!(
+                    "No MyBatis statement or method found for `{ns}.{stmt_id}`"
+                )))
+            }
+            "sync-db-source-schemas" | "open-db-console-for-source" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+                let raw = arg.ok_or_else(|| {
+                    Error::Invalid("Select a data source from the Database tool window".into())
+                })?;
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
+                let sources: Vec<DbContextSourceArg> =
+                    serde_json::from_value(parsed["sources"].clone())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                let first = sources.first().ok_or_else(|| {
+                    Error::Invalid("No database data source selected".into())
+                })?;
+                if id == "open-db-console-for-source" {
+                    open_database_console(&proj, &first.source_id, None, None)?;
+                    return Ok(None);
+                }
+                let report = sync_connected_database_schemas(
+                    &proj,
+                    Some(&first.source_id),
+                    None,
+                    None,
+                    100,
+                )?;
+                let table_count = report.tables.len();
+                self.upsert_live_db_tables(&root, report.tables);
+                self.post_panel_init(&root);
+                host::notify(
+                    NotificationLevel::Info,
+                    "MyBatisCodeHelperPro",
+                    &format!("Synced {table_count} table(s) from data source `{}`.", first.name),
+                );
+                Ok(None)
+            }
+            "sync-db-schema-tables" | "open-db-console-for-schema" => {
+                let root = self.ensure_project_scanned(Some(ctx));
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+                let raw = arg.ok_or_else(|| {
+                    Error::Invalid("Select a schema from the Database tool window".into())
+                })?;
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
+                let schemas: Vec<DbContextSchemaArg> =
+                    serde_json::from_value(parsed["schemas"].clone())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                let first = schemas.first().ok_or_else(|| {
+                    Error::Invalid("No database schema selected".into())
+                })?;
+                if id == "open-db-console-for-schema" {
+                    open_database_console(
+                        &proj,
+                        &first.source_id,
+                        None,
+                        (!first.schema.is_empty()).then_some(first.schema.as_str()),
+                    )?;
+                    return Ok(None);
+                }
+                let report = sync_connected_database_schemas(
+                    &proj,
+                    Some(&first.source_id),
+                    Some(&first.schema),
+                    None,
+                    100,
+                )?;
+                let table_count = report.tables.len();
+                self.upsert_live_db_tables(&root, report.tables);
+                self.post_panel_init(&root);
+                host::notify(
+                    NotificationLevel::Info,
+                    "MyBatisCodeHelperPro",
+                    &format!("Synced {table_count} table(s) from schema `{}`.", first.schema),
+                );
+                Ok(None)
+            }
+            "open-db-table-data" | "open-db-console-for-table" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a trusted project first".into()))?;
+                let raw = arg.ok_or_else(|| {
+                    Error::Invalid("Select a table from the Database tool window".into())
+                })?;
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
+                let entries: Vec<DbContextTableArg> =
+                    serde_json::from_value(parsed["tables"].clone())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                let first = entries.first().ok_or_else(|| {
+                    Error::Invalid("No database table selected".into())
+                })?;
+                if id == "open-db-table-data" {
+                    let tbl_ref = DatabaseTableRef {
+                        source_id: first.source_id.clone(),
+                        catalog: first.catalog.clone(),
+                        schema: first.schema.clone(),
+                        table: first.table.clone(),
+                    };
+                    open_database_table_data(&proj, &tbl_ref)?;
+                } else {
+                    let sql = if first.schema.is_empty() {
+                        format!("SELECT * FROM {} LIMIT 100;", first.table)
+                    } else {
+                        format!("SELECT * FROM {}.{} LIMIT 100;", first.schema, first.table)
+                    };
+                    open_database_console(
+                        &proj,
+                        &first.source_id,
+                        Some(&sql),
+                        (!first.schema.is_empty()).then_some(first.schema.as_str()),
+                    )?;
+                }
+                Ok(None)
+            }
+            "copy-db-column-result-mapping" => {
+                let raw = arg.ok_or_else(|| {
+                    Error::Invalid("Select one or more columns from the Database tool window".into())
+                })?;
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| Error::Invalid(e.to_string()))?;
+                let columns: Vec<DbContextColumnArg> =
+                    serde_json::from_value(parsed["columns"].clone())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                if columns.is_empty() {
+                    return Err(Error::Invalid("No database columns selected".into()));
+                }
+                let lines: Vec<String> = columns
+                    .iter()
+                    .map(|c| {
+                        let tag = if c.primary_key { "id" } else { "result" };
+                        let prop = snake_to_camel(&c.column);
+                        let (sql_ty, _, _) = parse_sql_type_str(&c.type_name);
+                        let _ = sql_type_to_java(&sql_ty, None, None);
+                        format!(
+                            "<{tag} column=\"{}\" property=\"{prop}\" jdbcType=\"{}\"/>",
+                            c.column,
+                            sql_ty.to_ascii_uppercase()
+                        )
+                    })
+                    .collect();
+                let xml_snippet = lines.join("\n");
+                let _ = host::copy_to_clipboard(&xml_snippet);
+                host::notify(
+                    NotificationLevel::Info,
+                    "MyBatisCodeHelperPro",
+                    &format!(
+                        "Copied {} MyBatis <result> mapping line(s) for `{}`.",
+                        lines.len(),
+                        columns[0].table
+                    ),
+                );
+                Ok(Some(xml_snippet))
+            }
             _ => Err(Error::NotFound(format!("Unknown command `{id}`"))),
         }
     }
@@ -1615,6 +2597,11 @@ impl Plugin for MyBatisPlugin {
                     self.sync_console_rules();
                     if let Some(root) = self.last_project_root.clone() {
                         self.post_panel_init(&root);
+                    }
+                }
+                Event::Other { kind, data } if kind == "run-output" => {
+                    if let Ok(run_ev) = serde_json::from_str::<RunOutputEvent>(data) {
+                        self.capture_run_output_chunk(run_ev);
                     }
                 }
                 Event::FileSaved(path) => {
@@ -1767,6 +2754,12 @@ impl Providers for MyBatisPlugin {
         let model = self.cache.get_or_init(&root);
         provide_code_actions(model, doc, selection)
     }
+
+    fn resolve_code_action(&mut self, doc: &ProviderDoc, action: CodeAction) -> Result<CodeAction, Error> {
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let model = self.cache.get_or_init(&root);
+        resolve_mybatis_code_action(model, doc, &action)
+    }
 }
 
 impl FileActions for MyBatisPlugin {
@@ -1786,8 +2779,80 @@ impl HoverProvider for MyBatisPlugin {
             version: doc.version,
             text: doc.text.clone(),
         };
+        let mut hover = {
+            let model = self.cache.get_or_init(&root);
+            provide_hover(model, &pdoc, at)
+        };
+        if (doc.language == "java" || doc.language == "kotlin")
+            && let Some(proj) = host::project_of(&doc.path)
+            && let Some(sem) = resolve_semantic_type_summary(&proj, &doc.path, at)
+        {
+            hover = Some(match hover {
+                Some(mut existing) => {
+                    existing.markdown = format!(
+                        "{}\n\n---\n### Semantic Info (LSP)\n{sem}",
+                        existing.markdown
+                    );
+                    existing
+                }
+                None => Hover::new(format!("### Semantic Info (LSP)\n{sem}")),
+            });
+        }
+        hover
+    }
+}
+
+impl CompletionResolveProvider for MyBatisPlugin {
+    fn completion(
+        &mut self,
+        doc: &ProviderDoc,
+        at: Position,
+        _trigger: Option<&str>,
+    ) -> ResolvableCompletionList {
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let model = self.cache.get_or_init(&root);
-        provide_hover(model, &pdoc, at)
+        provide_resolvable_completion_list(model, doc, at)
+    }
+
+    fn resolve(
+        &mut self,
+        doc: &ProviderDoc,
+        item: ResolvableCompletionItem,
+    ) -> Result<CompletionItem, Error> {
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let semantic = if (doc.language == "java" || doc.language == "kotlin")
+            && let Some(proj) = host::project_of(&doc.path)
+        {
+            let pos = item
+                .item
+                .replace
+                .map(|r| r.start)
+                .unwrap_or_else(|| Position::new(0, 0));
+            resolve_semantic_type_summary(&proj, &doc.path, pos)
+        } else {
+            None
+        };
+        let model = self.cache.get_or_init(&root);
+        Ok(resolve_completion_item(model, doc, item, semantic.as_deref()))
+    }
+}
+
+impl RenameProvider for MyBatisPlugin {
+    fn prepare_rename(&mut self, doc: &ProviderDoc, at: Position) -> Option<PrepareRename> {
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let model = self.cache.get_or_init(&root);
+        provide_prepare_rename(model, doc, at)
+    }
+
+    fn rename(
+        &mut self,
+        doc: &ProviderDoc,
+        at: Position,
+        new_name: &str,
+    ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let model = self.cache.get_or_init(&root);
+        provide_rename(model, doc, at, new_name)
     }
 }
 
@@ -1957,6 +3022,36 @@ impl LanguageFeatures for MyBatisPlugin {
         let model = self.cache.get_or_init(&root);
         provide_type_definition(model, &pdoc, at)
     }
+
+    fn signature_help(&mut self, doc: &LangDoc, at: Position) -> Option<SignatureHelp> {
+        if !is_provider_relevant(&doc.path, &doc.language, &doc.text) {
+            return None;
+        }
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let pdoc = ProviderDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let model = self.cache.get_or_init(&root);
+        provide_signature_help(model, &pdoc, at)
+    }
+
+    fn selection_ranges(&mut self, doc: &LangDoc, at: Position) -> Vec<Range> {
+        if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let pdoc = ProviderDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let model = self.cache.get_or_init(&root);
+        provide_selection_ranges(model, &pdoc, at)
+    }
 }
 
 impl Injections for MyBatisPlugin {
@@ -2012,6 +3107,31 @@ fn apply_single_edit(text: &str, edit: &openidea_plugin::TextEdit) -> String {
     out
 }
 
+fn parse_context_paths(arg: Option<&str>) -> Vec<String> {
+    let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        let mut out = Vec::new();
+        if let Some(p) = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(p.to_owned());
+        }
+        if let Some(arr) = val["paths"].as_array() {
+            for item in arr {
+                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !out.iter().any(|x| x == p)
+                {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![raw.to_owned()]
+}
+
 #[allow(dead_code)]
 fn _keep_unused(_: (BTreeMap<String, MyBatisProjectModel>, &dyn Fn(&str, &str) -> bool)) {
     let _ = path_within_root;
@@ -2031,7 +3151,9 @@ register_plugin!(
     search,
     mcp,
     providers,
-    completion_list
+    completion_list,
+    completion_resolve,
+    rename
 );
 
 #[cfg(test)]
@@ -3935,6 +5057,1118 @@ mod tests {
                 .files
                 .contains_key(service_path),
             "non-MyBatis ServiceImpl should not be inserted into project files"
+        );
+    }
+
+    #[test]
+    fn api21_live_database_schema_discovery_sync_and_table_context_commands() {
+        use openidea_plugin::{
+            ConnectedDataSource, DatabaseColumn, DatabaseForeignKey, DatabaseTableSchema,
+            DatabaseTableSummary,
+        };
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "database.schema",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let entity_path = "/project/src/main/java/com/example/entity/OrderRecord.java";
+        let entity_src = "package com.example.entity;\nimport com.baomidou.mybatisplus.annotation.TableName;\n@TableName(\"t_orders\")\npublic class OrderRecord {\n    private Long id;\n    private String orderNo;\n    private String missingCol;\n}\n";
+        mock.add_file(entity_path, entity_src);
+
+        mock.set_connected_data_sources(
+            "/project",
+            vec![ConnectedDataSource {
+                source_id: "pg:main".into(),
+                name: "Primary PG".into(),
+                driver: "postgres".into(),
+                database: Some("shop".into()),
+            }],
+        );
+        mock.set_database_schemas(
+            "/project",
+            "pg:main",
+            vec!["information_schema".into(), "public".into()],
+        );
+        mock.set_database_tables(
+            "/project",
+            "pg:main",
+            "public",
+            vec![DatabaseTableSummary {
+                name: "t_orders".into(),
+                kind: "table".into(),
+                comment: Some("Live Orders".into()),
+            }],
+        );
+        let tbl_ref = DatabaseTableRef {
+            source_id: "pg:main".into(),
+            catalog: Some("shop".into()),
+            schema: "public".into(),
+            table: "t_orders".into(),
+        };
+        mock.set_database_table_schema(
+            "/project",
+            &tbl_ref,
+            DatabaseTableSchema {
+                comment: Some("Live Orders".into()),
+                columns: vec![
+                    DatabaseColumn {
+                        name: "id".into(),
+                        data_type: "BIGINT".into(),
+                        nullable: false,
+                        default_value: Some("nextval('t_orders_id_seq')".into()),
+                        primary_key: true,
+                        comment: Some("Order ID".into()),
+                    },
+                    DatabaseColumn {
+                        name: "order_no".into(),
+                        data_type: "character varying(64)".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: false,
+                        comment: Some("Order Number".into()),
+                    },
+                    DatabaseColumn {
+                        name: "user_id".into(),
+                        data_type: "BIGINT".into(),
+                        nullable: true,
+                        default_value: None,
+                        primary_key: false,
+                        comment: None,
+                    },
+                ],
+                indexes: Vec::new(),
+                foreign_keys: vec![DatabaseForeignKey {
+                    columns: vec!["user_id".into()],
+                    referenced_schema: "public".into(),
+                    referenced_table: "sys_user".into(),
+                    referenced_columns: vec!["id".into()],
+                }],
+            },
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        let call_rpc = |p: &mut MyBatisPlugin, id: u64, method: &str, params: Value| -> Result<Value, String> {
+            let msg = json!({ "op": "rpc", "id": id, "method": method, "params": params }).to_string();
+            p.handle("mybatis-pro", ViewEvent::Message(msg), &inv).unwrap();
+            let (_, raw) = mock.view_messages().last().cloned().unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            if parsed["ok"] == true {
+                Ok(parsed["data"].clone())
+            } else {
+                Err(parsed["error"].as_str().unwrap_or("").to_owned())
+            }
+        };
+
+        // 1. Discover sources & schemas via RPC
+        let sources_res = call_rpc(&mut plugin, 1, "listConnectedSources", json!({})).unwrap();
+        assert_eq!(sources_res["sources"][0]["sourceId"], "pg:main");
+        let schemas_res = call_rpc(&mut plugin, 2, "listDatabaseSchemas", json!({ "sourceId": "pg:main" })).unwrap();
+        assert_eq!(schemas_res["schemas"].as_array().unwrap().len(), 2);
+
+        // 2. Sync live schemas (automatically skips information_schema and imports t_orders)
+        let sync_res = call_rpc(&mut plugin, 3, "syncLiveSchemas", json!({})).unwrap();
+        assert_eq!(sync_res["syncedCount"], 1);
+        assert_eq!(sync_res["schemasScanned"], 1);
+        let snap_tables = sync_res["snapshot"]["tables"].as_array().unwrap();
+        let live_orders = snap_tables.iter().find(|t| t["name"] == "t_orders").unwrap();
+        assert_eq!(live_orders["source"], "live-db:pg:main");
+        assert_eq!(live_orders["dialect"], "postgresql");
+        assert_eq!(live_orders["columns"][1]["javaType"], "String");
+
+        // 3. Entity vs live DB table diagnostics (MB014 catches `missingCol`)
+        let diags = plugin.diagnostics(&DiagnosticsDoc {
+            path: entity_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: entity_src.into(),
+        });
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("MB014") && d.message.contains("missingCol")),
+            "expected MB014 for missingCol against live DB t_orders: {diags:?}"
+        );
+
+        // 4. Database table context menu command (`generate-crud-from-db-table`)
+        let ctx_arg = json!({
+            "tables": [{
+                "sourceId": "pg:main",
+                "catalog": "shop",
+                "schema": "public",
+                "table": "t_orders",
+                "kind": "table",
+                "driver": "postgres"
+            }]
+        })
+        .to_string();
+        plugin
+            .run_command("generate-crud-from-db-table", &inv, Some(&ctx_arg))
+            .unwrap();
+        let (_, view_raw) = mock.view_messages().last().cloned().unwrap();
+        let init_msg: Value = serde_json::from_str(&view_raw).unwrap();
+        assert_eq!(init_msg["pending"]["tab"], "codegen");
+        assert_eq!(init_msg["pending"]["payload"]["selectedTable"], "t_orders");
+        assert_eq!(init_msg["pending"]["payload"]["dialect"], "postgresql");
+
+        // 5. `database.schema` alone must be denied from executing SQL
+        let denied = call_rpc(
+            &mut plugin,
+            4,
+            "executeSql",
+            json!({ "sourceId": "pg:main", "sql": "SELECT 1" }),
+        )
+        .unwrap_err();
+        assert!(denied.contains("Denied"), "expected Denied without database.query: {denied}");
+        let mcp_denied = plugin
+            .call(
+                "execute_mybatis_sql",
+                r#"{"sourceId":"pg:main","sql":"SELECT 1"}"#,
+                &inv,
+            )
+            .unwrap_err();
+        assert!(matches!(mcp_denied, Error::Denied(_)));
+    }
+
+    #[test]
+    fn api21_execute_sql_rpc_and_mcp_tool() {
+        use openidea_plugin::{
+            ConnectedDataSource, DatabaseColumn, DatabaseQueryColumn, DatabaseQueryResult,
+            DatabaseTableSchema, DatabaseTableSummary,
+        };
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "database.schema",
+            "database.query",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/src/main/resources/mapper/UserMapper.xml",
+            "<mapper namespace=\"com.example.UserMapper\"><select id=\"findActive\">SELECT id, user_name FROM sys_user <where><if test=\"status != null\">AND status = #{status}</if></where></select></mapper>",
+        );
+        mock.set_connected_data_sources(
+            "/project",
+            vec![ConnectedDataSource {
+                source_id: "mysql:dev".into(),
+                name: "Dev MySQL".into(),
+                driver: "mysql".into(),
+                database: Some("app".into()),
+            }],
+        );
+        mock.set_database_schemas("/project", "mysql:dev", vec!["app".into()]);
+        mock.set_database_tables(
+            "/project",
+            "mysql:dev",
+            "app",
+            vec![DatabaseTableSummary {
+                name: "sys_user".into(),
+                kind: "table".into(),
+                comment: Some("Users".into()),
+            }],
+        );
+        mock.set_database_table_schema(
+            "/project",
+            &DatabaseTableRef {
+                source_id: "mysql:dev".into(),
+                catalog: Some("app".into()),
+                schema: "app".into(),
+                table: "sys_user".into(),
+            },
+            DatabaseTableSchema {
+                comment: Some("Users".into()),
+                columns: vec![
+                    DatabaseColumn {
+                        name: "id".into(),
+                        data_type: "BIGINT".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: true,
+                        comment: None,
+                    },
+                    DatabaseColumn {
+                        name: "user_name".into(),
+                        data_type: "VARCHAR(64)".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: false,
+                        comment: None,
+                    },
+                ],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+        mock.set_database_query_result(
+            "/project",
+            "mysql:dev",
+            "SELECT id, user_name FROM sys_user",
+            DatabaseQueryResult {
+                columns: vec![
+                    DatabaseQueryColumn {
+                        name: "id".into(),
+                        type_name: "BIGINT".into(),
+                    },
+                    DatabaseQueryColumn {
+                        name: "user_name".into(),
+                        type_name: "VARCHAR".into(),
+                    },
+                ],
+                rows: vec![
+                    vec![Some("1".into()), Some("alice".into())],
+                    vec![Some("2".into()), Some("bob".into())],
+                ],
+                affected: None,
+                has_more: false,
+                elapsed_ms: 4,
+            },
+        );
+        let expected_eval_sql = crate::dynamic_sql::evaluate_dynamic_sql(
+            "SELECT id, user_name FROM sys_user <where><if test=\"status != null\">AND status = #{status}</if></where>",
+            &json!({ "status": "ACTIVE" }),
+            None,
+            &[],
+        )
+        .executable_sql;
+        mock.set_database_query_result(
+            "/project",
+            "mysql:dev",
+            &expected_eval_sql,
+            DatabaseQueryResult {
+                columns: vec![
+                    DatabaseQueryColumn {
+                        name: "id".into(),
+                        type_name: "BIGINT".into(),
+                    },
+                    DatabaseQueryColumn {
+                        name: "user_name".into(),
+                        type_name: "VARCHAR".into(),
+                    },
+                ],
+                rows: vec![vec![Some("1".into()), Some("alice".into())]],
+                affected: None,
+                has_more: false,
+                elapsed_ms: 2,
+            },
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // 1. WebView RPC `executeSql` (with implicit single source + maxRows clamping)
+        let msg = json!({
+            "op": "rpc",
+            "id": 10,
+            "method": "executeSql",
+            "params": { "sql": "SELECT id, user_name FROM sys_user", "maxRows": 1 }
+        })
+        .to_string();
+        plugin.handle("mybatis-pro", ViewEvent::Message(msg), &inv).unwrap();
+        let (_, raw) = mock.view_messages().last().cloned().unwrap();
+        let rpc_res: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rpc_res["ok"], true, "executeSql RPC failed: {rpc_res}");
+        assert_eq!(rpc_res["data"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(rpc_res["data"]["hasMore"], true);
+        assert_eq!(rpc_res["data"]["columns"][1]["name"], "user_name");
+
+        // 2. MCP `get_mybatis_context` with `syncLiveDatabase: true`
+        let ctx_raw = plugin
+            .call("get_mybatis_context", r#"{"syncLiveDatabase":true}"#, &inv)
+            .unwrap();
+        let ctx_val: Value = serde_json::from_str(&ctx_raw).unwrap();
+        assert_eq!(ctx_val["connectedSources"][0]["sourceId"], "mysql:dev");
+        assert!(
+            ctx_val["tables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "sys_user" && t["source"] == "live-db:mysql:dev")
+        );
+
+        // 3. MCP `execute_mybatis_sql` evaluating XML statement `com.example.UserMapper.findActive`
+        let mcp_raw = plugin
+            .call(
+                "execute_mybatis_sql",
+                r#"{"namespace":"com.example.UserMapper","statementId":"findActive","params":{"status":"ACTIVE"}}"#,
+                &inv,
+            )
+            .unwrap();
+        let mcp_val: Value = serde_json::from_str(&mcp_raw).unwrap();
+        assert_eq!(mcp_val["sourceId"], "mysql:dev");
+        assert_eq!(mcp_val["executedSql"], expected_eval_sql);
+        assert_eq!(mcp_val["rows"][0][1], "alice");
+    }
+
+    #[test]
+    fn idea_parity_entity_annotations_resultmap_fix_signature_help_and_selection_ranges() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/sql/schema.sql",
+            "CREATE TABLE sys_user (id BIGINT PRIMARY KEY, user_name VARCHAR(64), email VARCHAR(128));",
+        );
+
+        let entity_path = "/project/src/main/java/com/example/entity/User.java";
+        let entity_src = concat!(
+            "package com.example.entity;\n",
+            "import com.baomidou.mybatisplus.annotation.*;\n",
+            "@TableName(\"sys_\")\n",
+            "public class User {\n",
+            "    private Long id;\n",
+            "    @TableField(\"user_\")\n",
+            "    private String userName;\n",
+            "}\n",
+        );
+        let mapper_path = "/project/src/main/java/com/example/mapper/UserMapper.java";
+        let mapper_src = concat!(
+            "package com.example.mapper;\n",
+            "import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;\n",
+            "public interface UserMapper {\n",
+            "    default void q(QueryWrapper<Object> wrapper) {\n",
+            "        wrapper.between(\"id\", 1, );\n",
+            "    }\n",
+            "}\n",
+        );
+        let xml_path = "/project/src/main/resources/mapper/UserMapper.xml";
+        let xml_src = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<mapper namespace=\"com.example.mapper.UserMapper\">\n",
+            "    <resultMap id=\"BaseResultMap\" type=\"com.example.entity.User\">\n",
+            "        <id column=\"id\" property=\"id\"/>\n",
+            "    </resultMap>\n",
+            "    <select id=\"find\" resultMap=\"BaseResultMap\">\n",
+            "        SELECT id, user_name FROM sys_user WHERE user_name = #{userName, jdbcType=VARCHAR}\n",
+            "    </select>\n",
+            "</mapper>\n",
+        );
+
+        mock.add_file(entity_path, entity_src);
+        mock.add_file(mapper_path, mapper_src);
+        mock.add_file(xml_path, xml_src);
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let root = plugin.ensure_project_scanned(Some(&inv));
+        assert_eq!(root, "/project");
+
+        // 1. Entity @TableName & @TableField completions
+        let entity_pdoc = ProviderDoc {
+            path: entity_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: entity_src.into(),
+        };
+        let table_comp = Providers::completion(&mut plugin, &entity_pdoc, Position::new(2, 16), None);
+        assert!(
+            table_comp.iter().any(|i| i.label == "sys_user"),
+            "expected @TableName completion for sys_user: {:?}",
+            table_comp.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        let col_entity_src = entity_src.replacen("@TableName(\"sys_\")", "@TableName(\"sys_user\")", 1);
+        let col_entity_pdoc = ProviderDoc {
+            path: entity_path.into(),
+            language: "java".into(),
+            version: 2,
+            text: col_entity_src,
+        };
+        let col_comp = Providers::completion(&mut plugin, &col_entity_pdoc, Position::new(5, 22), None);
+        assert!(
+            col_comp.iter().any(|i| i.label == "user_name"),
+            "expected @TableField completion for user_name: {:?}",
+            col_comp.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        // 2. MB011 <resultMap> quick fix preserves existing entity field `userName`
+        let xml_pdoc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let rm_actions = plugin.code_actions(&xml_pdoc, Range::new(Position::new(2, 8), Position::new(2, 8)));
+        let mb011 = rm_actions
+            .iter()
+            .find(|a| a.title.contains("to resultMap `BaseResultMap`"))
+            .expect("expected MB011 resultMap quick fix");
+        let edit_text = &mb011.edits[0].1[0].text;
+        assert!(
+            edit_text.contains("<result column=\"user_name\" property=\"userName\"/>"),
+            "expected entity field `userName` in MB011 fix: {edit_text}"
+        );
+        assert!(
+            edit_text.contains("<result column=\"email\" property=\"email\"/>"),
+            "expected email column in MB011 fix: {edit_text}"
+        );
+
+        // 3. Signature help in XML #{...} and Java QueryWrapper.between(...)
+        let xml_ldoc = LangDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let xml_sig = plugin
+            .signature_help(&xml_ldoc, Position::new(6, 75))
+            .expect("expected signature help inside #{userName, ...}");
+        assert_eq!(xml_sig.active_parameter, 1);
+
+        let mapper_ldoc = LangDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        };
+        let java_sig = plugin
+            .signature_help(&mapper_ldoc, Position::new(4, 32))
+            .expect("expected signature help inside wrapper.between(\"id\", 1, )");
+        assert!(java_sig.signatures[0].label.starts_with("between("));
+        assert_eq!(java_sig.active_parameter, 2);
+
+        // 4. Selection ranges inside XML #{...}
+        let sel_ranges = plugin.selection_ranges(&xml_ldoc, Position::new(6, 63));
+        assert!(
+            sel_ranges.len() >= 3,
+            "expected >= 3 nested selection ranges inside #{{...}}: {sel_ranges:?}"
+        );
+        let inner = &sel_ranges[0];
+        let outer = sel_ranges.last().unwrap();
+        assert!(
+            outer.end.line >= inner.end.line,
+            "selection ranges should go innermost -> outermost: {sel_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn idea_parity_resolve_code_action_explain_entity_db_sync_and_sql_file_command() {
+        use openidea_plugin::{
+            ConnectedDataSource, DatabaseColumn, DatabaseQueryColumn, DatabaseQueryResult,
+            DatabaseTableRef, DatabaseTableSchema, DatabaseTableSummary,
+        };
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "database.query",
+            "ui.output",
+            "ui.notify",
+            "ui.diff",
+            "ui.prompt",
+            "storage",
+            "mcp",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/sql/order.sql",
+            "CREATE TABLE sys_order (id BIGINT PRIMARY KEY, order_no VARCHAR(64));",
+        );
+        let entity_path = "/project/src/main/java/com/example/entity/User.java";
+        let entity_src = concat!(
+            "package com.example.entity;\n",
+            "import com.baomidou.mybatisplus.annotation.TableName;\n",
+            "@TableName(\"sys_user\")\n",
+            "public class User {\n",
+            "    private Long id;\n",
+            "    private String userName;\n",
+            "    private String legacyCode;\n",
+            "}\n",
+        );
+        let mapper_path = "/project/src/main/java/com/example/mapper/UserMapper.java";
+        let mapper_src = concat!(
+            "package com.example.mapper;\n",
+            "import java.util.List;\n",
+            "public interface UserMapper {\n",
+            "    List<com.example.entity.User> findByUserName(String userName);\n",
+            "}\n",
+        );
+        let xml_path = "/project/src/main/resources/mapper/UserMapper.xml";
+        let xml_src = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<mapper namespace=\"com.example.mapper.UserMapper\">\n",
+            "    <select id=\"findAll\" resultType=\"com.example.entity.User\">\n",
+            "        SELECT id, user_name FROM sys_user\n",
+            "    </select>\n",
+            "</mapper>\n",
+        );
+        mock.add_file(entity_path, entity_src);
+        mock.add_file(mapper_path, mapper_src);
+        mock.add_file(xml_path, xml_src);
+
+        mock.set_connected_data_sources(
+            "/project",
+            vec![ConnectedDataSource {
+                source_id: "mysql:dev".into(),
+                name: "Dev MySQL".into(),
+                driver: "mysql".into(),
+                database: Some("app".into()),
+            }],
+        );
+        mock.set_database_schemas("/project", "mysql:dev", vec!["app".into()]);
+        mock.set_database_tables(
+            "/project",
+            "mysql:dev",
+            "app",
+            vec![DatabaseTableSummary {
+                name: "sys_user".into(),
+                kind: "table".into(),
+                comment: None,
+            }],
+        );
+        mock.set_database_table_schema(
+            "/project",
+            &DatabaseTableRef {
+                source_id: "mysql:dev".into(),
+                catalog: Some("app".into()),
+                schema: "app".into(),
+                table: "sys_user".into(),
+            },
+            DatabaseTableSchema {
+                comment: None,
+                columns: vec![
+                    DatabaseColumn {
+                        name: "id".into(),
+                        data_type: "BIGINT".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: true,
+                        comment: None,
+                    },
+                    DatabaseColumn {
+                        name: "user_name".into(),
+                        data_type: "VARCHAR(64)".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: false,
+                        comment: None,
+                    },
+                    DatabaseColumn {
+                        name: "email".into(),
+                        data_type: "VARCHAR(128)".into(),
+                        nullable: true,
+                        default_value: None,
+                        primary_key: false,
+                        comment: None,
+                    },
+                ],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+        mock.set_database_query_result(
+            "/project",
+            "mysql:dev",
+            "EXPLAIN SELECT id FROM sys_user",
+            DatabaseQueryResult {
+                columns: vec![DatabaseQueryColumn {
+                    name: "type".into(),
+                    type_name: "VARCHAR".into(),
+                }],
+                rows: vec![vec![Some("index".into())]],
+                affected: None,
+                has_more: false,
+                elapsed_ms: 1,
+            },
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // Sync live DB schema first so entity-vs-DB uses live DB columns
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(r#"{"op":"rpc","id":1,"method":"syncLiveSchemas","params":{"sourceId":"mysql:dev","schema":"app"}}"#.into()),
+                &inv,
+            )
+            .unwrap();
+
+        // 1. Lazy CodeAction: extract-sql-custom
+        let xml_pdoc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let xml_actions = plugin.code_actions(&xml_pdoc, Range::new(Position::new(3, 15), Position::new(3, 28)));
+        let custom_action = xml_actions
+            .into_iter()
+            .find(|a| a.data.as_deref().is_some_and(|d| d.starts_with("extract-sql-custom:")))
+            .expect("expected lazy extract-sql-custom code action");
+        mock.answer_next_prompt(Some(&["Custom_Cols"]));
+        let resolved_custom = plugin.resolve_code_action(&xml_pdoc, custom_action).unwrap();
+        let joined_custom: String = resolved_custom.edits[0]
+            .1
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_custom.contains("<include refid=\"Custom_Cols\"/>"));
+        assert!(joined_custom.contains("<sql id=\"Custom_Cols\">"));
+
+        // 2. Lazy CodeAction: gen-xml-style
+        let mapper_pdoc = ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        };
+        let java_actions = plugin.code_actions(&mapper_pdoc, Range::new(Position::new(3, 35), Position::new(3, 35)));
+        let style_action = java_actions
+            .into_iter()
+            .find(|a| a.data.as_deref().is_some_and(|d| d.starts_with("gen-xml-style:")))
+            .expect("expected lazy gen-xml-style code action");
+        mock.answer_next_prompt(Some(&["dynamic-if"]));
+        let resolved_style = plugin.resolve_code_action(&mapper_pdoc, style_action).unwrap();
+        assert_eq!(resolved_style.edits[0].0, xml_path);
+        assert!(resolved_style.edits[0].1[0].text.contains("id=\"findByUserName\""));
+
+        // 3. RPC `executeSql` with `explain: true`
+        let explain_msg = json!({
+            "op": "rpc",
+            "id": 2,
+            "method": "executeSql",
+            "params": { "sql": "SELECT id FROM sys_user", "explain": true }
+        })
+        .to_string();
+        plugin.handle("mybatis-pro", ViewEvent::Message(explain_msg), &inv).unwrap();
+        let (_, raw_explain) = mock.view_messages().last().cloned().unwrap();
+        let explain_res: Value = serde_json::from_str(&raw_explain).unwrap();
+        assert_eq!(explain_res["ok"], true, "explain RPC failed: {explain_res}");
+        assert_eq!(explain_res["data"]["executedSql"], "EXPLAIN SELECT id FROM sys_user");
+        assert_eq!(explain_res["data"]["rows"][0][0], "index");
+
+        // 4. RPC `sendToOutput`
+        let out_msg = json!({
+            "op": "rpc",
+            "id": 3,
+            "method": "sendToOutput",
+            "params": { "channel": "MyBatis SQL Log", "text": "SELECT id FROM sys_user;" }
+        })
+        .to_string();
+        plugin.handle("mybatis-pro", ViewEvent::Message(out_msg), &inv).unwrap();
+        let output_map = mock.output();
+        assert!(
+            output_map
+                .get("MyBatis SQL Log")
+                .is_some_and(|s| s.contains("SELECT id FROM sys_user;")),
+            "expected SQL written to Output channel: {output_map:?}"
+        );
+
+        // 5. RPC `syncEntityWithDb`
+        let sync_msg = json!({
+            "op": "rpc",
+            "id": 4,
+            "method": "syncEntityWithDb",
+            "params": { "entityName": "com.example.entity.User", "dialect": "mysql" }
+        })
+        .to_string();
+        plugin.handle("mybatis-pro", ViewEvent::Message(sync_msg), &inv).unwrap();
+        let (_, raw_sync) = mock.view_messages().last().cloned().unwrap();
+        let sync_res: Value = serde_json::from_str(&raw_sync).unwrap();
+        assert_eq!(sync_res["ok"], true, "syncEntityWithDb RPC failed: {sync_res}");
+        let missing_entity = sync_res["data"]["missingInEntity"].as_array().unwrap();
+        assert!(missing_entity.iter().any(|v| v.as_str().unwrap().contains("email")));
+        let missing_db = sync_res["data"]["missingInDb"].as_array().unwrap();
+        assert!(missing_db.iter().any(|v| v.as_str().unwrap().contains("legacyCode")));
+        assert!(!sync_res["data"]["mergedEntity"].as_str().unwrap().is_empty());
+        assert!(!sync_res["data"]["alterDdl"].as_str().unwrap().is_empty());
+
+        // 6. Command `generate-crud-from-sql-file` with JSON `{ "path": ... }` context arg
+        plugin
+            .run_command(
+                "generate-crud-from-sql-file",
+                &inv,
+                Some(r#"{"path":"/project/sql/order.sql"}"#),
+            )
+            .unwrap();
+        let (_, open_tab_raw) = mock.view_messages().last().cloned().unwrap();
+        let open_tab_val: Value = serde_json::from_str(&open_tab_raw).unwrap();
+        assert_eq!(open_tab_val["pending"]["payload"]["selectedTable"], "sys_order");
+        assert_eq!(open_tab_val["pending"]["payload"]["selectedTables"][0], "sys_order");
+    }
+
+    #[test]
+    fn api_1_21_rename_completion_resolve_semantics_console_links_db_and_manifest() {
+        use openidea_plugin::{
+            ConnectedDataSource, DatabaseColumn, DatabaseTableSchema, SymbolInfo,
+        };
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "editor.read",
+            "editor.write",
+            "storage",
+            "events",
+            "clipboard",
+            "database.schema",
+            "database.query",
+            "code.semantics",
+            "run.output",
+        ]);
+        seed_mybatis_project(&mock);
+        mock.on_own_command("console-link-restore-sql", |_| Ok(None));
+        mock.on_own_command("console-link-jump-statement", |_| Ok(None));
+
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        plugin
+            .handle("mybatis-pro", ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .unwrap();
+
+        // 1. run.output subscription + clickable console link rules registered on activation
+        assert!(
+            mock.subscriptions().contains(&EventKind::RunOutput),
+            "expected EventKind::RunOutput subscription"
+        );
+        let link_rules = mock.console_links();
+        assert_eq!(link_rules.len(), 2);
+        let manifest_toml = include_str!("../plugin.toml");
+        for lr in &link_rules {
+            let needle = format!("id = \"{}\"", lr.command);
+            assert!(
+                manifest_toml.contains(&needle),
+                "console link command {} must be declared in plugin.toml",
+                lr.command
+            );
+        }
+        assert!(manifest_toml.contains("\"code.semantics\""));
+        assert!(manifest_toml.contains("\"run.output\""));
+        assert!(manifest_toml.contains("\"rename\""));
+        assert!(manifest_toml.contains("resourceExtname == .sql && !resourceIsDir"));
+        assert!(manifest_toml.contains("database.source.context"));
+        assert!(manifest_toml.contains("database.schema.context"));
+        assert!(manifest_toml.contains("database.column.context"));
+
+        // 2. RenameProvider: Mapper method <-> XML <select id>, <sql id> <-> <include refid>,
+        //    <resultMap id> <-> resultMap="...", and @Param("status") <-> #{status}
+        let mapper_path = "/project/src/main/java/com/example/mapper/SysUserMapper.java";
+        let xml_path = "/project/src/main/resources/mapper/SysUserMapper.xml";
+        let mapper_doc = ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: SAMPLE_MAPPER_JAVA.into(),
+        };
+        let xml_doc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: SAMPLE_XML.into(),
+        };
+
+        let mapper_idx = crate::text_util::LineIndex::new(SAMPLE_MAPPER_JAVA);
+        let method_pos = mapper_idx.position(
+            SAMPLE_MAPPER_JAVA,
+            SAMPLE_MAPPER_JAVA.find("selectByStatus").unwrap() + 2,
+        );
+        let prep_m = plugin.prepare_rename(&mapper_doc, method_pos).unwrap();
+        assert_eq!(prep_m.placeholder.as_deref(), Some("selectByStatus"));
+        let rename_m = plugin.rename(&mapper_doc, method_pos, "selectActiveUsers").unwrap();
+        assert_eq!(rename_m.len(), 2);
+        assert!(rename_m.iter().any(|(p, edits)| p == mapper_path && edits[0].text == "selectActiveUsers"));
+        assert!(rename_m.iter().any(|(p, edits)| p == xml_path && edits[0].text == "selectActiveUsers"));
+
+        let param_pos = mapper_idx.position(
+            SAMPLE_MAPPER_JAVA,
+            SAMPLE_MAPPER_JAVA.find("@Param(\"status\")").unwrap() + 8,
+        );
+        let prep_p = plugin.prepare_rename(&mapper_doc, param_pos).unwrap();
+        assert_eq!(prep_p.placeholder.as_deref(), Some("status"));
+        let rename_p = plugin.rename(&mapper_doc, param_pos, "userStatus").unwrap();
+        assert!(rename_p.iter().any(|(p, _)| p == mapper_path));
+        assert!(rename_p.iter().any(|(p, _)| p == xml_path));
+
+        let xml_idx = crate::text_util::LineIndex::new(SAMPLE_XML);
+        let inc_pos = xml_idx.position(SAMPLE_XML, SAMPLE_XML.find("Base_Column_List").unwrap() + 2);
+        let rename_sql = plugin.rename(&xml_doc, inc_pos, "User_Columns").unwrap();
+        assert_eq!(rename_sql[0].0, xml_path);
+        assert_eq!(rename_sql[0].1.len(), 2);
+
+        let rmap_pos = xml_idx.position(SAMPLE_XML, SAMPLE_XML.find("BaseResultMap").unwrap() + 2);
+        let rename_rm = plugin.rename(&xml_doc, rmap_pos, "UserResultMap").unwrap();
+        assert_eq!(rename_rm[0].0, xml_path);
+        assert_eq!(rename_rm[0].1.len(), 2);
+
+        // 3. CompletionResolveProvider: preserves incomplete + opaque data and enriches doc/detail/additional_edits
+        let typed_mapper = SAMPLE_MAPPER_JAVA.replace("findByUserName", "findByUser");
+        let comp_doc = ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: typed_mapper.clone(),
+        };
+        let comp_list = plugin.completion_list(&comp_doc, Position::new(9, 20), None);
+        assert!(comp_list.incomplete);
+        let resolvable = <MyBatisPlugin as CompletionResolveProvider>::completion(
+            &mut plugin,
+            &comp_doc,
+            Position::new(9, 20),
+            None,
+        );
+        assert!(resolvable.incomplete);
+        let candidate = resolvable
+            .items
+            .iter()
+            .find(|i| i.item.label == "findByUserName")
+            .cloned()
+            .expect("expected resolvable findByUserName item");
+        assert!(candidate.data.as_deref().is_some_and(|d| d.starts_with("mb:method:")));
+
+        // Seed code.semantics mock responses (including jdt:// external URI)
+        mock.set_lsp_hover("/project", mapper_path, Position::new(9, 10), "`SysUser` — external JAR docs");
+        mock.set_lsp_type_definition(
+            "/project",
+            mapper_path,
+            Position::new(9, 10),
+            vec![Location {
+                path: "jdt://contents/demo.jar/com.example.entity/SysUser.class".into(),
+                range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+            }],
+        );
+        mock.set_lsp_document_symbols(
+            "/project",
+            "jdt://contents/demo.jar/com.example.entity/SysUser.class",
+            vec![SymbolInfo {
+                name: "userName".into(),
+                kind: "field".into(),
+                container: Some("SysUser".into()),
+                location: Location {
+                    path: "jdt://contents/demo.jar/com.example.entity/SysUser.class".into(),
+                    range: Range::new(Position::new(1, 2), Position::new(1, 10)),
+                },
+            }],
+        );
+        let orig_label = candidate.item.label.clone();
+        let orig_insert = candidate.item.insert_text.clone();
+        let orig_replace = candidate.item.replace;
+        let resolved = plugin.resolve(&comp_doc, candidate).unwrap();
+        assert_eq!(resolved.label, orig_label);
+        assert_eq!(resolved.insert_text, orig_insert);
+        assert_eq!(resolved.replace, orig_replace);
+        assert!(resolved.documentation.as_deref().is_some_and(|d| d.contains("sys_user")));
+        assert!(resolved.documentation.as_deref().is_some_and(|d| d.contains("jdt://")));
+
+        // 4. code.semantics Hover fallback when denied
+        let hover_some = plugin.hover(
+            &HoverDoc {
+                path: mapper_path.into(),
+                language: "java".into(),
+                version: 1,
+                text: SAMPLE_MAPPER_JAVA.into(),
+            },
+            method_pos,
+        );
+        assert!(hover_some.is_some());
+
+        // 5. RunOutput event buffering + getLiveConsoleLogs RPC + console-link-restore-sql & console-link-jump-statement
+        let chunk1 = RunOutputEvent {
+            run_id: "run-1".into(),
+            config_id: Some("boot-app".into()),
+            stream: "stdout".into(),
+            text: "==>  Preparing: SELECT id, status FROM sys_user WHERE status = ?\n==> Parameters: ACTIVE(String)\n<==      Total: 2\n".into(),
+        };
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "run-output".into(),
+                data: serde_json::to_string(&chunk1).unwrap(),
+            }],
+            &inv,
+        );
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 10,
+                        "method": "getLiveConsoleLogs",
+                        "params": { "dialect": "mysql" }
+                    })
+                    .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+        let (_, live_raw) = mock.view_messages().last().cloned().unwrap();
+        let live_json: Value = serde_json::from_str(&live_raw).unwrap();
+        assert_eq!(live_json["ok"], true);
+        assert_eq!(live_json["data"]["entries"].as_array().unwrap().len(), 1);
+        assert!(live_json["data"]["entries"][0]["executableSql"].as_str().unwrap().contains("'ACTIVE'"));
+
+        plugin
+            .run_command(
+                "console-link-restore-sql",
+                &inv,
+                Some(r#"{"text":"==>  Preparing: SELECT id, status FROM sys_user WHERE status = ?","line":"==>  Preparing: SELECT id, status FROM sys_user WHERE status = ?"}"#),
+            )
+            .unwrap();
+        let (_, restored_msg) = mock.view_messages().last().cloned().unwrap();
+        assert!(restored_msg.contains("sqllog"));
+        assert!(restored_msg.contains("ACTIVE"));
+
+        plugin
+            .run_command(
+                "console-link-jump-statement",
+                &inv,
+                Some(r#"{"text":"com.example.mapper.SysUserMapper.selectByStatus"}"#),
+            )
+            .unwrap();
+        assert!(mock.opened_locations().iter().any(|(p, _, _)| p == xml_path));
+
+        // 6. Database granular context commands & open-console / open-table-data APIs
+        mock.set_connected_data_sources(
+            "/project",
+            vec![ConnectedDataSource {
+                source_id: "mysql-1".into(),
+                name: "LocalMySQL".into(),
+                driver: "mysql".into(),
+                database: Some("app".into()),
+            }],
+        );
+        mock.set_database_schemas("/project", "mysql-1", vec!["app".into()]);
+        mock.set_database_tables(
+            "/project",
+            "mysql-1",
+            "app",
+            vec![openidea_plugin::DatabaseTableSummary {
+                name: "sys_user".into(),
+                kind: "table".into(),
+                comment: Some("Users".into()),
+            }],
+        );
+        mock.set_database_table_schema(
+            "/project",
+            &DatabaseTableRef {
+                source_id: "mysql-1".into(),
+                catalog: None,
+                schema: "app".into(),
+                table: "sys_user".into(),
+            },
+            DatabaseTableSchema {
+                columns: vec![DatabaseColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    primary_key: true,
+                    default_value: None,
+                    comment: Some("PK".into()),
+                }],
+                indexes: Vec::new(),
+                foreign_keys: vec![],
+                comment: Some("Users".into()),
+            },
+        );
+
+        plugin
+            .run_command(
+                "sync-db-source-schemas",
+                &inv,
+                Some(r#"{"sources":[{"sourceId":"mysql-1","name":"LocalMySQL","driver":"mysql","readOnly":false}]}"#),
+            )
+            .unwrap();
+        plugin
+            .run_command(
+                "open-db-console-for-schema",
+                &inv,
+                Some(r#"{"schemas":[{"sourceId":"mysql-1","catalog":null,"schema":"app","kind":"schema","driver":"mysql"}]}"#),
+            )
+            .unwrap();
+        plugin
+            .run_command(
+                "open-db-table-data",
+                &inv,
+                Some(r#"{"tables":[{"sourceId":"mysql-1","catalog":null,"schema":"app","table":"sys_user","driver":"mysql"}]}"#),
+            )
+            .unwrap();
+        plugin
+            .run_command(
+                "copy-db-column-result-mapping",
+                &inv,
+                Some(r#"{"columns":[{"sourceId":"mysql-1","catalog":null,"schema":"app","table":"sys_user","column":"user_name","typeName":"VARCHAR","nullable":false,"primaryKey":false,"foreignKey":false,"driver":"mysql"}]}"#),
+            )
+            .unwrap();
+        assert_eq!(mock.opened_db_consoles().len(), 1);
+        assert_eq!(mock.opened_db_tables().len(), 1);
+        assert!(mock.clipboard().unwrap().contains("<result column=\"user_name\" property=\"userName\" jdbcType=\"VARCHAR\"/>"));
+
+        // 7. WebView RPCs `openInDbConsole` and `openDbTableData`
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 11,
+                        "method": "openInDbConsole",
+                        "params": { "sourceId": "mysql-1", "sql": "SELECT 1;" }
+                    })
+                    .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 12,
+                        "method": "openDbTableData",
+                        "params": { "sourceId": "mysql-1", "schema": "app", "table": "sys_user" }
+                    })
+                    .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+        assert_eq!(mock.opened_db_consoles().len(), 2);
+        assert_eq!(mock.opened_db_tables().len(), 2);
+    }
+
+    #[test]
+    fn api_1_21_code_semantics_graceful_degradation_when_denied() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        let mapper_path = "/project/src/main/java/com/example/mapper/SysUserMapper.java";
+        mock.set_lsp_hover("/project", mapper_path, Position::new(8, 18), "should not leak when denied");
+
+        let mut plugin = MyBatisPlugin::default();
+        let idx = crate::text_util::LineIndex::new(SAMPLE_MAPPER_JAVA);
+        let pos = idx.position(
+            SAMPLE_MAPPER_JAVA,
+            SAMPLE_MAPPER_JAVA.find("selectByStatus").unwrap() + 2,
+        );
+        let h = plugin.hover(
+            &HoverDoc {
+                path: mapper_path.into(),
+                language: "java".into(),
+                version: 1,
+                text: SAMPLE_MAPPER_JAVA.into(),
+            },
+            pos,
+        );
+        assert!(h.is_some());
+        assert!(
+            !h.unwrap().markdown.contains("Semantic Info (LSP)"),
+            "hover must degrade cleanly without LSP section when code.semantics is denied"
         );
     }
 }
