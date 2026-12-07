@@ -12,6 +12,19 @@ pub struct OgnlValidation {
     pub referenced_vars: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OgnlIdentOccurrence {
+    pub name: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OgnlBindingAnalysis {
+    Complete(Vec<OgnlIdentOccurrence>),
+    Unsafe(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DynamicSqlResult {
@@ -196,6 +209,514 @@ pub fn extract_ognl_root_vars(expr: &str) -> Vec<String> {
         i += 1;
     }
     vars
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedOgnlChar {
+    ch: char,
+    raw_start: usize,
+    raw_end: usize,
+    from_entity: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OgnlBindingTokKind {
+    Ident(String),
+    StaticRef,
+    Number,
+    StringLit,
+    Dot,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Op,
+}
+
+#[derive(Debug, Clone)]
+struct OgnlBindingTok {
+    kind: OgnlBindingTokKind,
+    raw_start: usize,
+    raw_end: usize,
+    from_entity: bool,
+}
+
+fn decode_ognl_xml_chars(expr: &str) -> Vec<DecodedOgnlChar> {
+    let mut out = Vec::with_capacity(expr.len());
+    let mut i = 0usize;
+    let bytes = expr.as_bytes();
+    while i < expr.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = expr[i + 1..].find(';')
+            && semi_rel <= 12
+        {
+            let entity_body = &expr[i + 1..i + 1 + semi_rel];
+            let decoded = match entity_body {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity_body.starts_with("#x") || entity_body.starts_with("#X") => {
+                    let hex = &entity_body[2..];
+                    if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }
+                _ if entity_body.starts_with('#') => {
+                    let dec = &entity_body[1..];
+                    if !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()) {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                let raw_end = i + 1 + semi_rel + 1;
+                out.push(DecodedOgnlChar {
+                    ch,
+                    raw_start: i,
+                    raw_end,
+                    from_entity: true,
+                });
+                i = raw_end;
+                continue;
+            }
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        out.push(DecodedOgnlChar {
+            ch,
+            raw_start: i,
+            raw_end: next,
+            from_entity: false,
+        });
+        i = next;
+    }
+    out
+}
+
+fn is_ognl_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "null"
+            | "true"
+            | "false"
+            | "and"
+            | "or"
+            | "not"
+            | "eq"
+            | "neq"
+            | "lt"
+            | "lte"
+            | "gt"
+            | "gte"
+            | "in"
+            | "band"
+            | "bor"
+            | "xor"
+            | "shl"
+            | "shr"
+            | "ushr"
+            | "new"
+            | "instanceof"
+    )
+}
+
+/// Performs complete lexical & binding analysis of an OGNL expression for safe parameter rename.
+/// Returns `Complete(occurrences)` with raw byte spans in `expr`, or `Unsafe(reason)` if the
+/// expression uses dynamic/reflection constructs or invalid syntax that cannot be safely rewritten.
+pub fn analyze_ognl_bound_identifiers(expr: &str) -> OgnlBindingAnalysis {
+    let chars = decode_ognl_xml_chars(expr);
+    if chars.iter().all(|c| c.ch.is_whitespace()) {
+        return OgnlBindingAnalysis::Unsafe("OGNL expression is empty".into());
+    }
+
+    let mut tokens: Vec<OgnlBindingTok> = Vec::new();
+    let mut delims: Vec<char> = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // String / character literals `'...'` and `"..."`
+        if c.ch == '\'' || c.ch == '"' {
+            let quote = c.ch;
+            let raw_start = c.raw_start;
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i].ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i].ch == quote {
+                    let raw_end = chars[i].raw_end;
+                    tokens.push(OgnlBindingTok {
+                        kind: OgnlBindingTokKind::StringLit,
+                        raw_start,
+                        raw_end,
+                        from_entity: false,
+                    });
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return OgnlBindingAnalysis::Unsafe(
+                    "Unclosed string/character literal in OGNL expression".into(),
+                );
+            }
+            continue;
+        }
+
+        // Context variable / placeholder syntax `#root`, `#this`, `#_parameter`, `#{...}`
+        if c.ch == '#' {
+            return OgnlBindingAnalysis::Unsafe(
+                "OGNL `#` context variable reference cannot be statically renamed".into(),
+            );
+        }
+
+        // Static reference `@pkg.Class@member`
+        if c.ch == '@' {
+            let raw_start = c.raw_start;
+            let mut j = i + 1;
+            let cls_start = j;
+            while j < chars.len()
+                && (chars[j].ch.is_ascii_alphanumeric()
+                    || chars[j].ch == '_'
+                    || chars[j].ch == '.'
+                    || chars[j].ch == '$')
+            {
+                j += 1;
+            }
+            let has_cls_ident = chars[cls_start..j]
+                .iter()
+                .any(|dc| dc.ch.is_ascii_alphabetic() || dc.ch == '_');
+            if j == cls_start
+                || !has_cls_ident
+                || j >= chars.len()
+                || chars[j].ch != '@'
+            {
+                return OgnlBindingAnalysis::Unsafe(
+                    "Malformed OGNL static `@Class@member` reference".into(),
+                );
+            }
+            j += 1;
+            let mem_start = j;
+            while j < chars.len()
+                && (chars[j].ch.is_ascii_alphanumeric() || chars[j].ch == '_' || chars[j].ch == '$')
+            {
+                j += 1;
+            }
+            if j == mem_start {
+                return OgnlBindingAnalysis::Unsafe(
+                    "Malformed OGNL static `@Class@member` member name".into(),
+                );
+            }
+            let raw_end = chars[j - 1].raw_end;
+            tokens.push(OgnlBindingTok {
+                kind: OgnlBindingTokKind::StaticRef,
+                raw_start,
+                raw_end,
+                from_entity: false,
+            });
+            i = j;
+            continue;
+        }
+
+        // Projection/selection/root-switching `.(` and `.{`
+        if c.ch == '.' {
+            if let Some(next_ch) = chars.get(i + 1).map(|dc| dc.ch) {
+                if next_ch == '(' || next_ch == '{' {
+                    return OgnlBindingAnalysis::Unsafe(format!(
+                        "OGNL `.{next_ch}` dynamic evaluation changes binding root"
+                    ));
+                }
+            }
+            let prev_ok = tokens.last().is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    OgnlBindingTokKind::Ident(_)
+                        | OgnlBindingTokKind::StaticRef
+                        | OgnlBindingTokKind::StringLit
+                        | OgnlBindingTokKind::RParen
+                        | OgnlBindingTokKind::RBracket
+                        | OgnlBindingTokKind::RBrace
+                )
+            });
+            if !prev_ok {
+                return OgnlBindingAnalysis::Unsafe("Unexpected `.` in OGNL expression".into());
+            }
+            tokens.push(OgnlBindingTok {
+                kind: OgnlBindingTokKind::Dot,
+                raw_start: c.raw_start,
+                raw_end: c.raw_end,
+                from_entity: c.from_entity,
+            });
+            i += 1;
+            continue;
+        }
+
+        // Delimiters with OGNL projection/lambda guards
+        match c.ch {
+            '(' => {
+                delims.push('(');
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::LParen,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            ')' => {
+                if delims.pop() != Some('(') {
+                    return OgnlBindingAnalysis::Unsafe(
+                        "Unmatched closing `)` in OGNL expression".into(),
+                    );
+                }
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::RParen,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            '[' => {
+                delims.push('[');
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::LBracket,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            ']' => {
+                if delims.pop() != Some('[') {
+                    return OgnlBindingAnalysis::Unsafe(
+                        "Unmatched closing `]` in OGNL expression".into(),
+                    );
+                }
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::RBracket,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            '{' => {
+                if let Some(next_ch) = chars.get(i + 1).map(|dc| dc.ch)
+                    && matches!(next_ch, '?' | '^' | '$')
+                {
+                    return OgnlBindingAnalysis::Unsafe(format!(
+                        "OGNL `{next_ch}` collection selection/projection cannot be safely renamed"
+                    ));
+                }
+                delims.push('{');
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::LBrace,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            '}' => {
+                if delims.pop() != Some('{') {
+                    return OgnlBindingAnalysis::Unsafe(
+                        "Unmatched closing `}` in OGNL expression".into(),
+                    );
+                }
+                tokens.push(OgnlBindingTok {
+                    kind: OgnlBindingTokKind::RBrace,
+                    raw_start: c.raw_start,
+                    raw_end: c.raw_end,
+                    from_entity: c.from_entity,
+                });
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Identifiers `[A-Za-z_][A-Za-z0-9_]*`
+        if c.ch.is_ascii_alphabetic() || c.ch == '_' {
+            let mut j = i;
+            let mut name = String::new();
+            let mut any_entity = false;
+            while j < chars.len() && (chars[j].ch.is_ascii_alphanumeric() || chars[j].ch == '_') {
+                any_entity |= chars[j].from_entity;
+                name.push(chars[j].ch);
+                j += 1;
+            }
+            if j < chars.len() && chars[j].ch == '$' {
+                return OgnlBindingAnalysis::Unsafe(
+                    "OGNL identifier containing `$` cannot be safely analyzed".into(),
+                );
+            }
+            let raw_end = chars[j - 1].raw_end;
+            tokens.push(OgnlBindingTok {
+                kind: OgnlBindingTokKind::Ident(name),
+                raw_start: c.raw_start,
+                raw_end,
+                from_entity: any_entity,
+            });
+            i = j;
+            continue;
+        }
+
+        // Numeric literals
+        if c.ch.is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].ch.is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j].ch == '.' && chars[j + 1].ch.is_ascii_digit() {
+                j += 1;
+                while j < chars.len() && chars[j].ch.is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            if j < chars.len()
+                && matches!(
+                    chars[j].ch,
+                    'L' | 'l' | 'f' | 'F' | 'd' | 'D' | 'b' | 'B' | 'h' | 'H'
+                )
+            {
+                j += 1;
+            }
+            tokens.push(OgnlBindingTok {
+                kind: OgnlBindingTokKind::Number,
+                raw_start: c.raw_start,
+                raw_end: chars[j - 1].raw_end,
+                from_entity: false,
+            });
+            i = j;
+            continue;
+        }
+
+        // Reject OGNL lambda `:[ ... ]`
+        if c.ch == ':' && chars.get(i + 1).is_some_and(|dc| dc.ch == '[') {
+            return OgnlBindingAnalysis::Unsafe(
+                "OGNL lambda `:[...]` cannot be statically renamed".into(),
+            );
+        }
+
+        // Operators (multi-char first)
+        let next1 = chars.get(i + 1).map(|dc| dc.ch);
+        let next2 = chars.get(i + 2).map(|dc| dc.ch);
+        let op_len = match (c.ch, next1, next2) {
+            ('>', Some('>'), Some('>')) => Some(3),
+            ('=', Some('='), _)
+            | ('!', Some('='), _)
+            | ('<', Some('='), _)
+            | ('>', Some('='), _)
+            | ('&', Some('&'), _)
+            | ('|', Some('|'), _)
+            | ('<', Some('<'), _)
+            | ('>', Some('>'), _) => Some(2),
+            ('<', _, _)
+            | ('>', _, _)
+            | ('!', _, _)
+            | ('+', _, _)
+            | ('-', _, _)
+            | ('*', _, _)
+            | ('/', _, _)
+            | ('%', _, _)
+            | (',', _, _)
+            | ('?', _, _)
+            | (':', _, _)
+            | ('&', _, _)
+            | ('|', _, _)
+            | ('^', _, _)
+            | ('~', _, _)
+            | ('=', _, _)
+            | (';', _, _) => Some(1),
+            _ => None,
+        };
+        if let Some(len) = op_len {
+            tokens.push(OgnlBindingTok {
+                kind: OgnlBindingTokKind::Op,
+                raw_start: c.raw_start,
+                raw_end: chars[i + len - 1].raw_end,
+                from_entity: false,
+            });
+            i += len;
+            continue;
+        }
+
+        return OgnlBindingAnalysis::Unsafe(format!(
+            "Unsupported OGNL token `{}` in expression",
+            c.ch
+        ));
+    }
+
+    if !delims.is_empty() {
+        return OgnlBindingAnalysis::Unsafe(
+            "Unclosed delimiter `(`, `[`, or `{` in OGNL expression".into(),
+        );
+    }
+
+    let mut occurrences = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let OgnlBindingTokKind::Ident(ref name) = tok.kind else {
+            continue;
+        };
+        if is_ognl_keyword(name) {
+            continue;
+        }
+        let prev_is_dot = idx > 0 && tokens[idx - 1].kind == OgnlBindingTokKind::Dot;
+        let prev_is_type_kw = idx > 0
+            && matches!(
+                &tokens[idx - 1].kind,
+                OgnlBindingTokKind::Ident(kw) if kw == "new" || kw == "instanceof"
+            );
+        let next_is_lparen = tokens
+            .get(idx + 1)
+            .is_some_and(|t| t.kind == OgnlBindingTokKind::LParen);
+
+        if prev_is_dot || prev_is_type_kw || next_is_lparen {
+            continue;
+        }
+        if name == "_parameter" {
+            return OgnlBindingAnalysis::Unsafe(
+                "OGNL expression references implicit `_parameter` map/value".into(),
+            );
+        }
+        if tok.from_entity {
+            return OgnlBindingAnalysis::Unsafe(
+                "OGNL identifier encoded via XML character entity cannot be safely rewritten".into(),
+            );
+        }
+        occurrences.push(OgnlIdentOccurrence {
+            name: name.clone(),
+            byte_start: tok.raw_start,
+            byte_end: tok.raw_end,
+        });
+    }
+
+    OgnlBindingAnalysis::Complete(occurrences)
 }
 
 /// Evaluates an OGNL expression against a JSON parameter context.
@@ -1518,5 +2039,38 @@ mod tests {
         let v = validate_ognl_expression("flag == '1'");
         assert!(v.valid);
         assert!(!v.warnings.is_empty());
+    }
+
+    #[test]
+    fn analyzes_ognl_bound_identifiers_with_entities_literals_and_unsafe_cases() {
+        let expr = "status != null &amp;&amp; status.trim() != &quot;status&quot; and user.status != 'status' and @org.apache.commons.lang3.StringUtils@isNotBlank(status) and status in {'A', 'status'}";
+        let res = analyze_ognl_bound_identifiers(expr);
+        let OgnlBindingAnalysis::Complete(occs) = res else {
+            panic!("expected complete analysis, got {res:?}");
+        };
+        let names: Vec<&str> = occs.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, vec!["status", "status", "user", "status", "status"]);
+        for occ in &occs {
+            assert_eq!(&expr[occ.byte_start..occ.byte_end], occ.name);
+        }
+
+        // Bracket, ternary, and CJK literal UTF-8 offsets
+        let cjk_lit = "note == '状态status' ? map[status] : items[0].status";
+        let OgnlBindingAnalysis::Complete(occs2) = analyze_ognl_bound_identifiers(cjk_lit) else {
+            panic!("expected complete analysis for CJK string literal");
+        };
+        let names2: Vec<&str> = occs2.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names2, vec!["note", "map", "status", "items"]);
+        for occ in &occs2 {
+            assert_eq!(&cjk_lit[occ.byte_start..occ.byte_end], occ.name);
+        }
+
+        assert!(matches!(analyze_ognl_bound_identifiers("_parameter != null"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("#root.status != null"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("items.{id}.size() > 0"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("status.(id) != null"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("status == 'unclosed"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("(status != null"), OgnlBindingAnalysis::Unsafe(_)));
+        assert!(matches!(analyze_ognl_bound_identifiers("@BrokenStatic"), OgnlBindingAnalysis::Unsafe(_)));
     }
 }

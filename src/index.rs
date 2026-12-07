@@ -1078,7 +1078,9 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
 
             for ognl in &stmt.ognl_exprs {
                 for root_var in crate::dynamic_sql::extract_ognl_root_vars(&ognl.expr) {
-                    if !ognl.in_foreach_vars.contains(&root_var) {
+                    if !ognl.in_foreach_vars.contains(&root_var)
+                        && !ognl.in_bind_vars.contains(&root_var)
+                    {
                         edges.references.push(Anchor {
                             key: format!("mb-param#{ns}::{}::{root_var}", stmt.id),
                             range: ognl.range,

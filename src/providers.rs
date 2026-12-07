@@ -4,9 +4,11 @@ use crate::codegen::{
 };
 use crate::diagnostics::{
     WRAPPER_COLUMN_METHODS, extract_wrapper_var_bindings, infer_wrapper_entity_before,
-    inspect_project,
+    inspect_project, strip_index_brackets,
 };
-use crate::dynamic_sql::normalize_ognl_segment;
+use crate::dynamic_sql::{
+    OgnlBindingAnalysis, analyze_ognl_bound_identifiers, normalize_ognl_segment,
+};
 use crate::index::ProjectCache;
 use crate::method_name_sql::{complete_method_name, generate_sql_from_method_name};
 use crate::model::{
@@ -18,8 +20,8 @@ use crate::parser_java::{
     insert_sql_annotation_edit,
 };
 use crate::parser_xml::{
-    insert_result_map_entries_edit, insert_xml_statement_edit, wrap_cdata_comparison_edits,
-    xml_to_annotation_sql,
+    insert_result_map_entries_edit, insert_xml_statement_edit, scan_xml_fragment_body,
+    wrap_cdata_comparison_edits, xml_to_annotation_sql,
 };
 use crate::text_util::{LineIndex, ident_word_at, position_contains, simple_name, snake_to_camel};
 use openidea_plugin::file_actions::{FileAction, FileOperation};
@@ -3519,8 +3521,29 @@ fn is_valid_mybatis_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn advance_position(mut pos: Position, slice: &str) -> Position {
+    for ch in slice.chars() {
+        if ch == '\n' {
+            pos.line = pos.line.saturating_add(1);
+            pos.character = 0;
+        } else if ch != '\r' {
+            pos.character = pos.character.saturating_add(ch.len_utf16() as u32);
+        }
+    }
+    pos
+}
+
+fn sub_range_in_span(base_start: Position, raw: &str, byte_start: usize, byte_end: usize) -> Range {
+    let prefix = raw.get(..byte_start).unwrap_or("");
+    let segment = raw.get(byte_start..byte_end).unwrap_or("");
+    let start_pos = advance_position(base_start, prefix);
+    let end_pos = advance_position(start_pos, segment);
+    Range::new(start_pos, end_pos)
+}
+
 fn param_root_range(param: &crate::model::ParamRef) -> Range {
-    let root_utf16 = param.root_name.encode_utf16().count() as u32;
+    let root_ident = strip_index_brackets(&param.root_name);
+    let root_utf16 = root_ident.encode_utf16().count() as u32;
     let end_char = if param.inner_range.start.line == param.inner_range.end.line {
         param
             .inner_range
@@ -3535,6 +3558,238 @@ fn param_root_range(param: &crate::model::ParamRef) -> Range {
         param.inner_range.start,
         Position::new(param.inner_range.start.line, end_char),
     )
+}
+
+fn is_var_shadowed(foreach_vars: &[String], bind_vars: &[String], name: &str) -> bool {
+    foreach_vars.iter().any(|v| v == name) || bind_vars.iter().any(|v| v == name)
+}
+
+fn check_var_capture(
+    foreach_vars: &[String],
+    bind_vars: &[String],
+    maybe_bind_vars: &[String],
+    new_name: &str,
+    context: &str,
+) -> Result<(), Error> {
+    if is_var_shadowed(foreach_vars, bind_vars, new_name)
+        || maybe_bind_vars.iter().any(|v| v == new_name)
+    {
+        return Err(Error::Invalid(format!(
+            "Cannot rename parameter to `{new_name}`: it would be captured by local dynamic variable `{new_name}` in {context}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_param_brackets_safe(param: &crate::model::ParamRef, old_name: &str) -> Result<(), Error> {
+    let inner = param
+        .raw
+        .trim()
+        .strip_prefix("#{")
+        .or_else(|| param.raw.trim().strip_prefix("${"))
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    let expr_part = inner.split(',').next().unwrap_or(inner).trim();
+    if !expr_part.contains('[') {
+        return Ok(());
+    }
+    let bytes = expr_part.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            let mut depth = 1i32;
+            let content_start = i + 1;
+            let mut j = content_start;
+            let mut inner_quote: Option<u8> = None;
+            while j < bytes.len() && depth > 0 {
+                let jb = bytes[j];
+                if let Some(iq) = inner_quote {
+                    if jb == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if jb == iq {
+                        inner_quote = None;
+                    }
+                } else if jb == b'\'' || jb == b'"' {
+                    inner_quote = Some(jb);
+                } else if jb == b'[' {
+                    depth += 1;
+                } else if jb == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return Err(Error::Invalid(format!(
+                    "Cannot safely rename parameter `{old_name}`: unclosed bracket in `{expr_part}`"
+                )));
+            }
+            let bracket_inner = expr_part[content_start..j].trim();
+            let is_literal_index = bracket_inner.bytes().all(|cb| cb.is_ascii_digit())
+                || (bracket_inner.len() >= 2
+                    && ((bracket_inner.starts_with('\'') && bracket_inner.ends_with('\''))
+                        || (bracket_inner.starts_with('"') && bracket_inner.ends_with('"'))));
+            if !is_literal_index {
+                match analyze_ognl_bound_identifiers(bracket_inner) {
+                    OgnlBindingAnalysis::Unsafe(reason) => {
+                        return Err(Error::Invalid(format!(
+                            "Cannot safely rename parameter `{old_name}`: {reason} in `{expr_part}`"
+                        )));
+                    }
+                    OgnlBindingAnalysis::Complete(occs) => {
+                        if occs.iter().any(|o| o.name == old_name) {
+                            return Err(Error::Invalid(format!(
+                                "Cannot safely rename parameter `{old_name}`: dynamic bracket reference in `{expr_part}`"
+                            )));
+                        }
+                    }
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn verify_include_safe_for_param_rename(
+    model: &MyBatisProjectModel,
+    current_ns: &str,
+    refid: &str,
+    old_name: &str,
+    visited: &mut std::collections::BTreeSet<String>,
+) -> Result<(), Error> {
+    if refid.contains("${") || refid.contains("#{") {
+        return Err(Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}`: dynamic `<include refid=\"{refid}\"/>`"
+        )));
+    }
+    let (target_ns, frag_id) = match refid.rsplit_once('.') {
+        Some((ns, id)) => (ns, id),
+        None => (current_ns, refid),
+    };
+    let visit_key = format!("{target_ns}::{frag_id}");
+    if !visited.insert(visit_key) {
+        return Ok(());
+    }
+    let mut found_body: Option<String> = None;
+    for xml in model.xmls_for_namespace(target_ns) {
+        if let Some(frag) = xml.sql_fragments.iter().find(|f| f.id == frag_id) {
+            found_body = Some(frag.body.clone());
+            break;
+        }
+    }
+    let Some(body) = found_body else {
+        return Err(Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}`: unresolved `<include refid=\"{refid}\"/>`"
+        )));
+    };
+    let (params, includes, ognl_exprs, unsafe_reason) = scan_xml_fragment_body(&body);
+    if let Some(reason) = unsafe_reason {
+        return Err(Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}` in `<sql id=\"{frag_id}\">`: {reason}"
+        )));
+    }
+    for param in &params {
+        let root_ident = strip_index_brackets(&param.root_name);
+        if root_ident == "_parameter" {
+            return Err(Error::Invalid(format!(
+                "Cannot safely rename parameter `{old_name}`: included fragment `{frag_id}` uses `_parameter`"
+            )));
+        }
+        check_param_brackets_safe(param, old_name)?;
+        if root_ident == old_name
+            && !is_var_shadowed(&param.in_foreach_vars, &param.in_bind_vars, old_name)
+        {
+            return Err(Error::Invalid(format!(
+                "Cannot safely rename parameter `{old_name}`: referenced inside included fragment `<sql id=\"{frag_id}\">`"
+            )));
+        }
+    }
+    for ognl in &ognl_exprs {
+        match analyze_ognl_bound_identifiers(&ognl.expr) {
+            OgnlBindingAnalysis::Unsafe(reason) => {
+                return Err(Error::Invalid(format!(
+                    "Cannot safely rename parameter `{old_name}` in `<sql id=\"{frag_id}\">`: {reason}"
+                )));
+            }
+            OgnlBindingAnalysis::Complete(occs) => {
+                if occs.iter().any(|o| o.name == old_name)
+                    && !is_var_shadowed(&ognl.in_foreach_vars, &ognl.in_bind_vars, old_name)
+                {
+                    return Err(Error::Invalid(format!(
+                        "Cannot safely rename parameter `{old_name}`: OGNL reference inside included fragment `<sql id=\"{frag_id}\">`"
+                    )));
+                }
+            }
+        }
+    }
+    for inc in &includes {
+        verify_include_safe_for_param_rename(model, target_ns, &inc.refid, old_name, visited)?;
+    }
+    Ok(())
+}
+
+fn validate_mapper_method_for_param_rename(
+    mapper: &MapperInterface,
+    method: &crate::model::MapperMethod,
+    old_name: &str,
+    new_name: &str,
+) -> Result<Range, Error> {
+    if mapper.methods.iter().filter(|m| m.name == method.name).count() > 1 {
+        return Err(Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}`: mapper method `{}` is overloaded",
+            method.name
+        )));
+    }
+    if method.sql_annotation.is_some() {
+        return Err(Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}`: inline SQL annotation on `{}` is not supported for safe rename",
+            method.name
+        )));
+    }
+    let mut matching_ann_range: Option<Range> = None;
+    for mp in &method.params {
+        if mp.param_annotation.as_deref() == Some(old_name) {
+            matching_ann_range = mp.param_annotation_range;
+        } else if mp.effective_mybatis_name() == new_name
+            || mp.param_annotation.as_deref() == Some(new_name)
+        {
+            return Err(Error::Invalid(format!(
+                "Cannot rename parameter `{old_name}` to `{new_name}`: collides with another parameter on `{}`",
+                method.name
+            )));
+        }
+    }
+    matching_ann_range.ok_or_else(|| {
+        Error::Invalid(format!(
+            "Cannot safely rename parameter `{old_name}`: missing `@Param(\"{old_name}\")` declaration on mapper method `{}`",
+            method.name
+        ))
+    })
 }
 
 fn push_unique_rename_edit(
@@ -3611,15 +3866,41 @@ pub fn provide_prepare_rename(
                 });
             }
             for param in &stmt.params {
-                if !param.in_foreach_vars.iter().any(|v| v == &param.root_name)
-                    && !param.in_bind_vars.iter().any(|v| v == &param.root_name)
+                let root_ident = strip_index_brackets(&param.root_name);
+                if !root_ident.is_empty()
+                    && !is_var_shadowed(&param.in_foreach_vars, &param.in_bind_vars, root_ident)
                 {
                     let rr = param_root_range(param);
                     if position_contains(rr, at) {
                         return Some(PrepareRename {
                             range: rr,
-                            placeholder: Some(param.root_name.clone()),
+                            placeholder: Some(root_ident.to_owned()),
                         });
+                    }
+                }
+            }
+            for ognl in &stmt.ognl_exprs {
+                if position_contains(ognl.range, at)
+                    && let OgnlBindingAnalysis::Complete(occs) =
+                        analyze_ognl_bound_identifiers(&ognl.expr)
+                {
+                    for occ in occs {
+                        if !is_var_shadowed(&ognl.in_foreach_vars, &ognl.in_bind_vars, &occ.name)
+                            && !ognl.maybe_bind_vars.iter().any(|v| v == &occ.name)
+                        {
+                            let occ_range = sub_range_in_span(
+                                ognl.range.start,
+                                &ognl.expr,
+                                occ.byte_start,
+                                occ.byte_end,
+                            );
+                            if position_contains(occ_range, at) {
+                                return Some(PrepareRename {
+                                    range: occ_range,
+                                    placeholder: Some(occ.name),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -3683,6 +3964,10 @@ pub fn provide_rename(
                         (&param.param_annotation, param.param_annotation_range)
                         && position_contains(ann_range, at)
                     {
+                        if trimmed == old_ann {
+                            return Ok(Vec::new());
+                        }
+                        validate_mapper_method_for_param_rename(mapper, method, old_ann, trimmed)?;
                         push_unique_rename_edit(
                             &mut edits_by_file,
                             &mapper.path,
@@ -3696,7 +3981,7 @@ pub fn provide_rename(
                             old_ann,
                             trimmed,
                             &mut edits_by_file,
-                        );
+                        )?;
                         return Ok(edits_by_file.into_iter().collect());
                     }
                 }
@@ -3729,40 +4014,84 @@ pub fn provide_rename(
                 rename_result_map_id(model, &xml.namespace, rm_id, trimmed, &mut edits_by_file);
                 return Ok(edits_by_file.into_iter().collect());
             }
+            let mut xml_target_param: Option<String> = None;
             for param in &stmt.params {
-                if !param.in_foreach_vars.iter().any(|v| v == &param.root_name)
-                    && !param.in_bind_vars.iter().any(|v| v == &param.root_name)
+                let root_ident = strip_index_brackets(&param.root_name);
+                if !root_ident.is_empty()
+                    && !is_var_shadowed(&param.in_foreach_vars, &param.in_bind_vars, root_ident)
                 {
                     let rr = param_root_range(param);
                     if position_contains(rr, at) {
-                        let old_param = param.root_name.clone();
-                        rename_param_in_xmls(
-                            model,
-                            &xml.namespace,
-                            &stmt.id,
-                            &old_param,
-                            trimmed,
-                            &mut edits_by_file,
-                        );
-                        for mapper in model.mappers_for_fqn(&xml.namespace) {
-                            if let Some(m) = mapper.methods.iter().find(|mm| mm.name == stmt.id) {
-                                for mp in &m.params {
-                                    if mp.param_annotation.as_deref() == Some(old_param.as_str())
-                                        && let Some(ann_range) = mp.param_annotation_range
-                                    {
-                                        push_unique_rename_edit(
-                                            &mut edits_by_file,
-                                            &mapper.path,
-                                            ann_range,
-                                            trimmed.to_owned(),
-                                        );
-                                    }
+                        xml_target_param = Some(root_ident.to_owned());
+                        break;
+                    }
+                }
+            }
+            if xml_target_param.is_none() {
+                for ognl in &stmt.ognl_exprs {
+                    if position_contains(ognl.range, at)
+                        && let OgnlBindingAnalysis::Complete(occs) =
+                            analyze_ognl_bound_identifiers(&ognl.expr)
+                    {
+                        for occ in occs {
+                            if !is_var_shadowed(
+                                &ognl.in_foreach_vars,
+                                &ognl.in_bind_vars,
+                                &occ.name,
+                            ) && !ognl.maybe_bind_vars.iter().any(|v| v == &occ.name)
+                            {
+                                let occ_range = sub_range_in_span(
+                                    ognl.range.start,
+                                    &ognl.expr,
+                                    occ.byte_start,
+                                    occ.byte_end,
+                                );
+                                if position_contains(occ_range, at) {
+                                    xml_target_param = Some(occ.name);
+                                    break;
                                 }
                             }
                         }
-                        return Ok(edits_by_file.into_iter().collect());
+                    }
+                    if xml_target_param.is_some() {
+                        break;
                     }
                 }
+            }
+            if let Some(old_param) = xml_target_param {
+                if trimmed == old_param {
+                    return Ok(Vec::new());
+                }
+                let mut found_mapper_param = false;
+                for mapper in model.mappers_for_fqn(&xml.namespace) {
+                    if let Some(m) = mapper.methods.iter().find(|mm| mm.name == stmt.id) {
+                        let ann_range = validate_mapper_method_for_param_rename(
+                            mapper, m, &old_param, trimmed,
+                        )?;
+                        found_mapper_param = true;
+                        push_unique_rename_edit(
+                            &mut edits_by_file,
+                            &mapper.path,
+                            ann_range,
+                            trimmed.to_owned(),
+                        );
+                    }
+                }
+                if !found_mapper_param {
+                    return Err(Error::Invalid(format!(
+                        "Cannot safely rename XML parameter `{old_param}`: no linked mapper method `{}.{}` with `@Param(\"{old_param}\")`",
+                        xml.namespace, stmt.id
+                    )));
+                }
+                rename_param_in_xmls(
+                    model,
+                    &xml.namespace,
+                    &stmt.id,
+                    &old_param,
+                    trimmed,
+                    &mut edits_by_file,
+                )?;
+                return Ok(edits_by_file.into_iter().collect());
             }
         }
         for frag in &xml.sql_fragments {
@@ -3789,7 +4118,7 @@ pub fn provide_rename(
 }
 
 fn rename_statement_pair(
-    model: &MyBatisProjectModel,
+    model: &mut MyBatisProjectModel,
     namespace: &str,
     old_id: &str,
     new_id: &str,
@@ -3804,16 +4133,19 @@ fn rename_statement_pair(
     }
     let qualified_old = format!("{namespace}.{old_id}");
     let qualified_new = format!("{namespace}.{new_id}");
-    for xml in model.xmls_for_namespace(namespace) {
-        for st in &xml.statements {
-            if st.id == old_id {
-                push_unique_rename_edit(edits_by_file, &xml.path, st.id_range, new_id.to_owned());
+    for xml in model.all_xmls() {
+        let same_ns = xml.namespace == namespace;
+        if same_ns {
+            for st in &xml.statements {
+                if st.id == old_id {
+                    push_unique_rename_edit(edits_by_file, &xml.path, st.id_range, new_id.to_owned());
+                }
             }
         }
         for rm in &xml.result_maps {
             for nested in &rm.nested {
                 if let (Some(sel), Some(sel_range)) = (&nested.select, nested.select_range) {
-                    if sel == old_id {
+                    if same_ns && sel == old_id {
                         push_unique_rename_edit(edits_by_file, &xml.path, sel_range, new_id.to_owned());
                     } else if *sel == qualified_old {
                         push_unique_rename_edit(
@@ -3904,17 +4236,75 @@ fn rename_param_in_xmls(
     old_name: &str,
     new_name: &str,
     edits_by_file: &mut std::collections::BTreeMap<String, Vec<TextEdit>>,
-) {
+) -> Result<(), Error> {
+    let mut visited_includes = std::collections::BTreeSet::new();
     for xml in model.xmls_for_namespace(namespace) {
         for st in &xml.statements {
             if st.id != stmt_id {
                 continue;
             }
-            for param in &st.params {
-                if param.root_name == old_name
-                    && !param.in_foreach_vars.iter().any(|v| v == old_name)
-                    && !param.in_bind_vars.iter().any(|v| v == old_name)
+            if let Some(reason) = &st.unsafe_dynamic_reason {
+                return Err(Error::Invalid(format!(
+                    "Cannot safely rename parameter `{old_name}` in `{stmt_id}`: {reason}"
+                )));
+            }
+            if let Some(kp) = &st.key_property
+                && kp
+                    .split(',')
+                    .map(str::trim)
+                    .any(|part| strip_index_brackets(part.split('.').next().unwrap_or(part)) == old_name)
+            {
+                return Err(Error::Invalid(format!(
+                    "Cannot safely rename parameter `{old_name}`: referenced in `keyProperty=\"{kp}\"`"
+                )));
+            }
+            for sk in &st.select_keys {
+                if sk
+                    .key_property
+                    .split(',')
+                    .map(str::trim)
+                    .any(|part| strip_index_brackets(part.split('.').next().unwrap_or(part)) == old_name)
                 {
+                    return Err(Error::Invalid(format!(
+                        "Cannot safely rename parameter `{old_name}`: referenced in `<selectKey keyProperty=\"{}\">`",
+                        sk.key_property
+                    )));
+                }
+            }
+            for inc in &st.includes {
+                verify_include_safe_for_param_rename(
+                    model,
+                    &xml.namespace,
+                    &inc.refid,
+                    old_name,
+                    &mut visited_includes,
+                )?;
+            }
+            for param in &st.params {
+                let root_ident = strip_index_brackets(&param.root_name);
+                if root_ident == "_parameter" {
+                    return Err(Error::Invalid(format!(
+                        "Cannot safely rename parameter `{old_name}`: statement `{stmt_id}` uses implicit `_parameter`"
+                    )));
+                }
+                check_param_brackets_safe(param, old_name)?;
+                if root_ident == old_name {
+                    if is_var_shadowed(&param.in_foreach_vars, &param.in_bind_vars, old_name) {
+                        continue;
+                    }
+                    if param.maybe_bind_vars.iter().any(|v| v == old_name) {
+                        return Err(Error::Invalid(format!(
+                            "Cannot safely rename parameter `{old_name}`: `{}` may be shadowed by a conditional `<bind name=\"{old_name}\">`",
+                            param.raw
+                        )));
+                    }
+                    check_var_capture(
+                        &param.in_foreach_vars,
+                        &param.in_bind_vars,
+                        &param.maybe_bind_vars,
+                        new_name,
+                        &param.raw,
+                    )?;
                     push_unique_rename_edit(
                         edits_by_file,
                         &xml.path,
@@ -3923,8 +4313,54 @@ fn rename_param_in_xmls(
                     );
                 }
             }
+            for ognl in &st.ognl_exprs {
+                match analyze_ognl_bound_identifiers(&ognl.expr) {
+                    OgnlBindingAnalysis::Unsafe(reason) => {
+                        return Err(Error::Invalid(format!(
+                            "Cannot safely rename parameter `{old_name}` in `<{}>`: {reason}",
+                            ognl.tag
+                        )));
+                    }
+                    OgnlBindingAnalysis::Complete(occs) => {
+                        for occ in occs {
+                            if occ.name != old_name {
+                                continue;
+                            }
+                            if is_var_shadowed(&ognl.in_foreach_vars, &ognl.in_bind_vars, old_name) {
+                                continue;
+                            }
+                            if ognl.maybe_bind_vars.iter().any(|v| v == old_name) {
+                                return Err(Error::Invalid(format!(
+                                    "Cannot safely rename parameter `{old_name}`: OGNL `{}` may be shadowed by a conditional `<bind name=\"{old_name}\">`",
+                                    ognl.expr
+                                )));
+                            }
+                            check_var_capture(
+                                &ognl.in_foreach_vars,
+                                &ognl.in_bind_vars,
+                                &ognl.maybe_bind_vars,
+                                new_name,
+                                &format!("<{} ...>", ognl.tag),
+                            )?;
+                            let range = sub_range_in_span(
+                                ognl.range.start,
+                                &ognl.expr,
+                                occ.byte_start,
+                                occ.byte_end,
+                            );
+                            push_unique_rename_edit(
+                                edits_by_file,
+                                &xml.path,
+                                range,
+                                new_name.to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
+    Ok(())
 }
 
 /// Wraps MyBatis completions with opaque resolution tokens for lazy docs and additional edits (API 1.21).

@@ -188,7 +188,7 @@ fn parse_statement(
     };
 
     let raw_body = text[body_start..body_end].to_owned();
-    let (params, includes, ognl_exprs, sql_text_ranges) =
+    let (params, includes, ognl_exprs, sql_text_ranges, unsafe_dynamic_reason) =
         scan_statement_body(text, idx, body_start, body_end);
     let select_keys = parse_select_keys(text, idx, body_start, body_end);
 
@@ -216,6 +216,7 @@ fn parse_statement(
             includes,
             ognl_exprs,
             sql_text_ranges,
+            unsafe_dynamic_reason,
         },
         full_end,
     ))
@@ -255,20 +256,73 @@ fn parse_select_keys(
     keys
 }
 
+struct DynamicScopeFrame {
+    tag: String,
+    conditional: bool,
+    foreach_vars: Vec<String>,
+    bind_vars: Vec<String>,
+}
+
+fn push_unique_var(vars: &mut Vec<String>, name: String) {
+    if !vars.iter().any(|v| v == &name) {
+        vars.push(name);
+    }
+}
+
+fn active_foreach_vars(stack: &[DynamicScopeFrame]) -> Vec<String> {
+    let mut out = Vec::new();
+    for frame in stack {
+        for v in &frame.foreach_vars {
+            push_unique_var(&mut out, v.clone());
+        }
+    }
+    out
+}
+
+fn active_bind_vars(top_bind_vars: &[String], stack: &[DynamicScopeFrame]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in top_bind_vars {
+        push_unique_var(&mut out, v.clone());
+    }
+    for frame in stack {
+        for v in &frame.bind_vars {
+            push_unique_var(&mut out, v.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn scan_xml_fragment_body(
+    body: &str,
+) -> (Vec<ParamRef>, Vec<IncludeRef>, Vec<OgnlExpr>, Option<String>) {
+    let idx = LineIndex::new(body);
+    let (params, includes, ognl_exprs, _, unsafe_reason) =
+        scan_statement_body(body, &idx, 0, body.len());
+    (params, includes, ognl_exprs, unsafe_reason)
+}
+
 fn scan_statement_body(
     text: &str,
     idx: &LineIndex,
     body_start: usize,
     body_end: usize,
-) -> (Vec<ParamRef>, Vec<IncludeRef>, Vec<OgnlExpr>, Vec<Range>) {
+) -> (
+    Vec<ParamRef>,
+    Vec<IncludeRef>,
+    Vec<OgnlExpr>,
+    Vec<Range>,
+    Option<String>,
+) {
     let mut params = Vec::new();
     let mut includes = Vec::new();
     let mut ognl_exprs = Vec::new();
     let mut sql_text_ranges = Vec::new();
     let mut seen_offsets = std::collections::BTreeSet::new();
 
-    let mut foreach_stack: Vec<Vec<String>> = Vec::new();
-    let mut bind_vars: Vec<String> = Vec::new();
+    let mut scope_stack: Vec<DynamicScopeFrame> = Vec::new();
+    let mut top_bind_vars: Vec<String> = Vec::new();
+    let mut maybe_bind_vars: Vec<String> = Vec::new();
+    let mut unsafe_dynamic_reason: Option<String> = None;
     let bytes = text.as_bytes();
     let mut pos = body_start;
     let mut text_seg_start = body_start;
@@ -279,25 +333,31 @@ fn scan_statement_body(
     {
         pos += rel;
         if bytes[pos] == b'#' || bytes[pos] == b'$' {
-            if (bytes[pos..body_end].starts_with(b"#{")
-                || bytes[pos..body_end].starts_with(b"${"))
-                && let Some(close) = text[pos + 2..body_end].find('}')
+            if bytes[pos..body_end].starts_with(b"#{")
+                || bytes[pos..body_end].starts_with(b"${")
             {
-                let full_end = pos + 2 + close + 1;
-                if seen_offsets.insert(pos)
-                    && let Some(pr) = parse_param_ref(
-                        text,
-                        idx,
-                        pos,
-                        full_end,
-                        &current_vars(&foreach_stack),
-                        &bind_vars,
-                    )
-                {
-                    params.push(pr);
+                if let Some(close) = text[pos + 2..body_end].find('}') {
+                    let full_end = pos + 2 + close + 1;
+                    if seen_offsets.insert(pos)
+                        && let Some(mut pr) = parse_param_ref(
+                            text,
+                            idx,
+                            pos,
+                            full_end,
+                            &active_foreach_vars(&scope_stack),
+                            &active_bind_vars(&top_bind_vars, &scope_stack),
+                        )
+                    {
+                        pr.maybe_bind_vars = maybe_bind_vars.clone();
+                        params.push(pr);
+                    }
+                    pos = full_end;
+                    continue;
                 }
-                pos = full_end;
-                continue;
+                if unsafe_dynamic_reason.is_none() {
+                    unsafe_dynamic_reason =
+                        Some("Unclosed `#{...}` or `${...}` placeholder in XML body".into());
+                }
             }
             pos += 1;
             continue;
@@ -309,6 +369,9 @@ fn scan_statement_body(
                 pos += 4 + end + 3;
                 text_seg_start = pos;
                 continue;
+            }
+            if unsafe_dynamic_reason.is_none() {
+                unsafe_dynamic_reason = Some("Unclosed XML comment in statement body".into());
             }
             pos = body_end;
             text_seg_start = pos;
@@ -326,99 +389,194 @@ fn scan_statement_body(
                     cdata_inner_end,
                     &mut sql_text_ranges,
                 );
-                scan_params_in_slice(
+                let has_unclosed = scan_params_in_slice(
                     text,
                     idx,
                     cdata_inner_start,
                     cdata_inner_end,
-                    &current_vars(&foreach_stack),
-                    &bind_vars,
+                    &active_foreach_vars(&scope_stack),
+                    &active_bind_vars(&top_bind_vars, &scope_stack),
+                    &maybe_bind_vars,
                     &mut params,
                 );
+                if has_unclosed && unsafe_dynamic_reason.is_none() {
+                    unsafe_dynamic_reason =
+                        Some("Unclosed `#{...}` or `${...}` placeholder in CDATA".into());
+                }
                 pos = cdata_inner_end + 3;
                 text_seg_start = pos;
                 continue;
+            } else if unsafe_dynamic_reason.is_none() {
+                unsafe_dynamic_reason = Some("Unclosed `<![CDATA[` section in statement body".into());
             }
         }
         if bytes[pos..body_end].starts_with(b"</") {
             flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
             if let Some(close_end) = text[pos..body_end].find('>') {
                 let close_name = text[pos + 2..pos + close_end].trim();
-                if close_name == "foreach" {
-                    foreach_stack.pop();
+                if matches!(
+                    close_name,
+                    "foreach" | "if" | "when" | "otherwise" | "choose"
+                ) {
+                    if scope_stack.last().is_some_and(|f| f.tag == close_name) {
+                        let popped = scope_stack.pop().unwrap();
+                        for bv in popped.bind_vars {
+                            push_unique_var(&mut maybe_bind_vars, bv);
+                        }
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason = Some(format!(
+                            "Unmatched closing tag `</{close_name}>` in statement body"
+                        ));
+                    }
                 }
                 pos += close_end + 1;
                 text_seg_start = pos;
                 continue;
             }
-        } else if let Some(tag_name) = read_tag_name(text, pos + 1)
-            && let Some((self_closing, tag_end)) = find_tag_open_end(text, pos)
-        {
-            flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
-            let tag_end = tag_end.min(body_end);
-            let attrs = &text[pos..tag_end];
-            if tag_name == "include"
-                && let Some((refid, rs, re)) = extract_attr_with_span(attrs, "refid")
-            {
-                includes.push(IncludeRef {
-                    refid,
-                    range: idx.range(text, pos + rs, pos + re),
-                });
-            } else if (tag_name == "if" || tag_name == "when")
-                && let Some((expr, rs, re)) = extract_attr_with_span(attrs, "test")
-            {
-                ognl_exprs.push(OgnlExpr {
-                    expr,
-                    tag: tag_name.clone(),
-                    range: idx.range(text, pos + rs, pos + re),
-                    in_foreach_vars: current_vars(&foreach_stack),
-                    in_bind_vars: bind_vars.clone(),
-                });
-            } else if tag_name == "bind" {
-                if let Some((name, _, _)) = extract_attr_with_span(attrs, "name") {
-                    bind_vars.push(name);
-                }
-                if let Some((expr, rs, re)) = extract_attr_with_span(attrs, "value") {
-                    ognl_exprs.push(OgnlExpr {
-                        expr,
-                        tag: "bind".into(),
-                        range: idx.range(text, pos + rs, pos + re),
-                        in_foreach_vars: current_vars(&foreach_stack),
-                        in_bind_vars: bind_vars.clone(),
-                    });
-                }
-            } else if tag_name == "foreach" && !self_closing {
-                let mut vars = Vec::new();
-                if let Some((item, _, _)) = extract_attr_with_span(attrs, "item") {
-                    vars.push(item);
-                }
-                if let Some((index, _, _)) = extract_attr_with_span(attrs, "index") {
-                    vars.push(index);
-                }
-                if let Some((coll, rs, re)) = extract_attr_with_span(attrs, "collection") {
-                    ognl_exprs.push(OgnlExpr {
-                        expr: coll,
-                        tag: "foreach".into(),
-                        range: idx.range(text, pos + rs, pos + re),
-                        in_foreach_vars: current_vars(&foreach_stack),
-                        in_bind_vars: bind_vars.clone(),
-                    });
-                }
-                foreach_stack.push(vars);
+            if unsafe_dynamic_reason.is_none() {
+                unsafe_dynamic_reason = Some("Unclosed XML closing tag in statement body".into());
             }
-            pos = tag_end;
-            text_seg_start = pos;
-            continue;
+        } else if let Some(tag_name) = read_tag_name(text, pos + 1) {
+            if let Some((self_closing, tag_end)) = find_tag_open_end(text, pos) {
+                flush_sql_segment(text, idx, text_seg_start, pos, &mut sql_text_ranges);
+                let tag_end = tag_end.min(body_end);
+                let attrs = &text[pos..tag_end];
+                if tag_name == "include" {
+                    if let Some((refid, rs, re)) = extract_attr_with_span(attrs, "refid") {
+                        includes.push(IncludeRef {
+                            refid,
+                            range: idx.range(text, pos + rs, pos + re),
+                        });
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason =
+                            Some("<include> tag is missing `refid` attribute".into());
+                    }
+                } else if tag_name == "if" || tag_name == "when" {
+                    if let Some((expr, rs, re)) = extract_attr_with_span(attrs, "test") {
+                        ognl_exprs.push(OgnlExpr {
+                            expr,
+                            tag: tag_name.clone(),
+                            range: idx.range(text, pos + rs, pos + re),
+                            in_foreach_vars: active_foreach_vars(&scope_stack),
+                            in_bind_vars: active_bind_vars(&top_bind_vars, &scope_stack),
+                            maybe_bind_vars: maybe_bind_vars.clone(),
+                        });
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason =
+                            Some(format!("<{tag_name}> tag is missing `test` attribute"));
+                    }
+                    if !self_closing {
+                        scope_stack.push(DynamicScopeFrame {
+                            tag: tag_name,
+                            conditional: true,
+                            foreach_vars: Vec::new(),
+                            bind_vars: Vec::new(),
+                        });
+                    }
+                } else if (tag_name == "choose" || tag_name == "otherwise") && !self_closing {
+                    scope_stack.push(DynamicScopeFrame {
+                        conditional: tag_name == "otherwise",
+                        tag: tag_name,
+                        foreach_vars: Vec::new(),
+                        bind_vars: Vec::new(),
+                    });
+                } else if tag_name == "bind" {
+                    let name_opt = extract_attr_with_span(attrs, "name");
+                    let value_opt = extract_attr_with_span(attrs, "value");
+                    // Evaluate <bind value="..."> in the outer scope before binding `name`.
+                    if let Some((expr, rs, re)) = value_opt {
+                        ognl_exprs.push(OgnlExpr {
+                            expr,
+                            tag: "bind".into(),
+                            range: idx.range(text, pos + rs, pos + re),
+                            in_foreach_vars: active_foreach_vars(&scope_stack),
+                            in_bind_vars: active_bind_vars(&top_bind_vars, &scope_stack),
+                            maybe_bind_vars: maybe_bind_vars.clone(),
+                        });
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason =
+                            Some("<bind> tag is missing `value` attribute".into());
+                    }
+                    if let Some((name, _, _)) = name_opt
+                        && !name.trim().is_empty()
+                    {
+                        if let Some(frame) = scope_stack.iter_mut().rfind(|f| f.conditional) {
+                            push_unique_var(&mut frame.bind_vars, name);
+                        } else {
+                            push_unique_var(&mut top_bind_vars, name);
+                        }
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason =
+                            Some("<bind> tag is missing valid `name` attribute".into());
+                    }
+                } else if tag_name == "foreach" {
+                    // Evaluate <foreach collection="..."> BEFORE introducing loop variables.
+                    if let Some((coll, rs, re)) = extract_attr_with_span(attrs, "collection") {
+                        ognl_exprs.push(OgnlExpr {
+                            expr: coll,
+                            tag: "foreach".into(),
+                            range: idx.range(text, pos + rs, pos + re),
+                            in_foreach_vars: active_foreach_vars(&scope_stack),
+                            in_bind_vars: active_bind_vars(&top_bind_vars, &scope_stack),
+                            maybe_bind_vars: maybe_bind_vars.clone(),
+                        });
+                    } else if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason =
+                            Some("<foreach> tag is missing `collection` attribute".into());
+                    }
+                    if !self_closing {
+                        let mut vars = Vec::new();
+                        if let Some((item, _, _)) = extract_attr_with_span(attrs, "item")
+                            && !item.trim().is_empty()
+                        {
+                            push_unique_var(&mut vars, item);
+                        }
+                        if let Some((index, _, _)) = extract_attr_with_span(attrs, "index")
+                            && !index.trim().is_empty()
+                        {
+                            push_unique_var(&mut vars, index);
+                        }
+                        scope_stack.push(DynamicScopeFrame {
+                            tag: "foreach".into(),
+                            conditional: true,
+                            foreach_vars: vars,
+                            bind_vars: Vec::new(),
+                        });
+                    }
+                } else if tag_name == "property" || tag_name == "script" {
+                    if unsafe_dynamic_reason.is_none() {
+                        unsafe_dynamic_reason = Some(format!(
+                            "Dynamic tag `<{tag_name}>` cannot be safely analyzed for parameter rename"
+                        ));
+                    }
+                }
+                pos = tag_end;
+                text_seg_start = pos;
+                continue;
+            } else if unsafe_dynamic_reason.is_none() {
+                unsafe_dynamic_reason =
+                    Some(format!("Unclosed `<{tag_name}` start tag in statement body"));
+            }
         }
         pos += 1;
     }
 
-    flush_sql_segment(text, idx, text_seg_start, body_end, &mut sql_text_ranges);
-    (params, includes, ognl_exprs, sql_text_ranges)
-}
+    if !scope_stack.is_empty() && unsafe_dynamic_reason.is_none() {
+        let tags: Vec<&str> = scope_stack.iter().map(|f| f.tag.as_str()).collect();
+        unsafe_dynamic_reason = Some(format!(
+            "Unclosed dynamic tag(s) `{}` in statement body",
+            tags.join(">, <")
+        ));
+    }
 
-fn current_vars(stack: &[Vec<String>]) -> Vec<String> {
-    stack.iter().flatten().cloned().collect()
+    flush_sql_segment(text, idx, text_seg_start, body_end, &mut sql_text_ranges);
+    (
+        params,
+        includes,
+        ognl_exprs,
+        sql_text_ranges,
+        unsafe_dynamic_reason,
+    )
 }
 
 fn flush_sql_segment(
@@ -451,29 +609,34 @@ fn scan_params_in_slice(
     end: usize,
     foreach_vars: &[String],
     bind_vars: &[String],
+    maybe_bind_vars: &[String],
     out: &mut Vec<ParamRef>,
-) {
+) -> bool {
+    let mut has_unclosed = false;
     let bytes = text.as_bytes();
     let mut i = start;
     while let Some(rel) = bytes[i..end].iter().position(|&b| b == b'#' || b == b'$') {
         i += rel;
-        if i + 2 >= end {
+        if i + 2 > end {
             break;
         }
-        if (bytes[i..end].starts_with(b"#{") || bytes[i..end].starts_with(b"${"))
-            && let Some(close) = text[i + 2..end].find('}')
-        {
-            let full_end = i + 2 + close + 1;
-            if let Some(pr) =
-                parse_param_ref(text, idx, i, full_end, foreach_vars, bind_vars)
-            {
-                out.push(pr);
+        if bytes[i..end].starts_with(b"#{") || bytes[i..end].starts_with(b"${") {
+            if let Some(close) = text[i + 2..end].find('}') {
+                let full_end = i + 2 + close + 1;
+                if let Some(mut pr) =
+                    parse_param_ref(text, idx, i, full_end, foreach_vars, bind_vars)
+                {
+                    pr.maybe_bind_vars = maybe_bind_vars.to_vec();
+                    out.push(pr);
+                }
+                i = full_end;
+                continue;
             }
-            i = full_end;
-            continue;
+            has_unclosed = true;
         }
         i += 1;
     }
+    has_unclosed
 }
 
 pub fn parse_param_ref(
@@ -533,6 +696,7 @@ pub fn parse_param_ref(
         inner_range,
         in_foreach_vars: foreach_vars.to_vec(),
         in_bind_vars: bind_vars.to_vec(),
+        maybe_bind_vars: Vec::new(),
     })
 }
 

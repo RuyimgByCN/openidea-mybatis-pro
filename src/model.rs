@@ -217,6 +217,8 @@ pub struct ParamRef {
     pub inner_range: Range,
     pub in_foreach_vars: Vec<String>,
     pub in_bind_vars: Vec<String>,
+    #[serde(default)]
+    pub maybe_bind_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +236,8 @@ pub struct OgnlExpr {
     pub range: Range,
     pub in_foreach_vars: Vec<String>,
     pub in_bind_vars: Vec<String>,
+    #[serde(default)]
+    pub maybe_bind_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +274,8 @@ pub struct XmlStatement {
     pub includes: Vec<IncludeRef>,
     pub ognl_exprs: Vec<OgnlExpr>,
     pub sql_text_ranges: Vec<Range>,
+    #[serde(default)]
+    pub unsafe_dynamic_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

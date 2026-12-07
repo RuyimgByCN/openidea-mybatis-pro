@@ -358,7 +358,9 @@ pub fn inspect_project(
                         continue;
                     }
                     let root_seg = normalize_ognl_segment(&chain[0]);
-                    if ognl.in_foreach_vars.contains(&root_seg) {
+                    if ognl.in_foreach_vars.contains(&root_seg)
+                        || ognl.in_bind_vars.contains(&root_seg)
+                    {
                         continue;
                     }
                     if let Some(err_msg) = validate_ognl_chain(
@@ -652,7 +654,7 @@ fn check_key_property(
     true
 }
 
-fn strip_index_brackets(seg: &str) -> &str {
+pub(crate) fn strip_index_brackets(seg: &str) -> &str {
     seg.split('[').next().unwrap_or(seg).trim()
 }
 

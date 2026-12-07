@@ -5892,8 +5892,21 @@ mod tests {
         let prep_p = plugin.prepare_rename(&mapper_doc, param_pos).unwrap();
         assert_eq!(prep_p.placeholder.as_deref(), Some("status"));
         let rename_p = plugin.rename(&mapper_doc, param_pos, "userStatus").unwrap();
-        assert!(rename_p.iter().any(|(p, _)| p == mapper_path));
-        assert!(rename_p.iter().any(|(p, _)| p == xml_path));
+        let renamed_mapper_src = apply_text_edits(
+            SAMPLE_MAPPER_JAVA,
+            &rename_p
+                .iter()
+                .find(|(p, _)| p == mapper_path)
+                .unwrap()
+                .1,
+        );
+        let renamed_xml_src = apply_text_edits(
+            SAMPLE_XML,
+            &rename_p.iter().find(|(p, _)| p == xml_path).unwrap().1,
+        );
+        assert!(renamed_mapper_src.contains("@Param(\"userStatus\")"));
+        assert!(renamed_xml_src.contains("<if test=\"userStatus != null and userStatus != ''\">"));
+        assert!(renamed_xml_src.contains("AND status = #{userStatus}"));
 
         let xml_idx = crate::text_util::LineIndex::new(SAMPLE_XML);
         let inc_pos = xml_idx.position(SAMPLE_XML, SAMPLE_XML.find("Base_Column_List").unwrap() + 2);
@@ -6170,5 +6183,276 @@ mod tests {
             !h.unwrap().markdown.contains("Semantic Info (LSP)"),
             "hover must degrade cleanly without LSP section when code.semantics is denied"
         );
+    }
+
+    fn apply_text_edits(text: &str, edits: &[TextEdit]) -> String {
+        let idx = crate::text_util::LineIndex::new(text);
+        let mut byte_edits: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let s = idx.offset(text, e.range.start).expect("valid start offset");
+                let end = idx.offset(text, e.range.end).expect("valid end offset");
+                assert!(s <= end);
+                (s, end, e.text.as_str())
+            })
+            .collect();
+        byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for w in byte_edits.windows(2) {
+            assert!(
+                w[1].1 <= w[0].0,
+                "overlapping rename edits: {:?} vs {:?}",
+                w[1],
+                w[0]
+            );
+        }
+        let mut out = text.to_owned();
+        for (s, end, rep) in byte_edits {
+            out.replace_range(s..end, rep);
+        }
+        out
+    }
+
+    #[test]
+    fn rename_param_updates_dynamic_sql_ognl_respects_scopes_and_declines_unsafe() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read", "events"]);
+        mock.set_project_root(Some("/proj"));
+        let mapper_path = "/proj/src/main/java/com/example/UserMapper.java";
+        let xml_path = "/proj/src/main/resources/UserMapper.xml";
+
+        let mapper_src = r#"package com.example;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import java.util.List;
+@Mapper
+public interface UserMapper {
+    List<Integer> selectByStatus(@Param("status") String status, @Param("user") Object user);
+}"#;
+
+        // 1. Reviewer exact reproduction via public RenameProvider
+        let repro_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.UserMapper">
+  <select id="selectByStatus" resultType="int">
+    SELECT id FROM sys_user
+    <where><if test="status != null">status = #{status}</if></where>
+  </select>
+</mapper>"#;
+
+        mock.add_file(mapper_path, mapper_src);
+        mock.add_file(xml_path, repro_xml);
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let mapper_doc = ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: mapper_src.into(),
+        };
+        let mut xml_doc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: repro_xml.into(),
+        };
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut plugin,
+            &IndexDoc {
+                path: mapper_path.into(),
+                text: mapper_src.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut plugin,
+            &IndexDoc {
+                path: xml_path.into(),
+                text: repro_xml.into(),
+                symbols: Vec::new(),
+            },
+        );
+
+        let m_idx = crate::text_util::LineIndex::new(mapper_src);
+        let p_pos = m_idx.position(mapper_src, mapper_src.find("@Param(\"status\")").unwrap() + 8);
+        let prep = plugin.prepare_rename(&mapper_doc, p_pos).unwrap();
+        assert_eq!(prep.placeholder.as_deref(), Some("status"));
+        let edits = plugin.rename(&mapper_doc, p_pos, "userStatus").unwrap();
+        let new_mapper = apply_text_edits(
+            mapper_src,
+            &edits.iter().find(|(p, _)| p == mapper_path).unwrap().1,
+        );
+        let new_repro_xml = apply_text_edits(
+            repro_xml,
+            &edits.iter().find(|(p, _)| p == xml_path).unwrap().1,
+        );
+        assert!(new_mapper.contains("@Param(\"userStatus\")"));
+        assert!(
+            new_repro_xml.contains("<if test=\"userStatus != null\">status = #{userStatus}</if>"),
+            "unexpected XML after rename: {new_repro_xml}"
+        );
+
+        // 2. Complex OGNL, XML entities, string literals, static call, <foreach>, self-shadowing <bind>, and XML-initiated OGNL rename
+        let complex_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.UserMapper">
+  <select id="selectByStatus" resultType="int">
+    SELECT id FROM sys_user
+    <where>
+      <if test="status != null &amp;&amp; status.trim() != &quot;status&quot; and user.status != 'status'">
+        AND status = #{status}
+      </if>
+      <choose>
+        <when test="@org.apache.commons.lang3.StringUtils@isNotBlank(status)">
+          AND status = #{status}
+        </when>
+      </choose>
+      <foreach collection="status" item="status" index="idx" open="(" separator="," close=")">
+        <if test="status != null">#{status}</if>
+      </foreach>
+      <bind name="status" value="'%' + status + '%'"/>
+      <if test="status != null">AND pattern = #{status}</if>
+    </where>
+  </select>
+</mapper>"#;
+
+        mock.add_file(xml_path, complex_xml);
+        let mut plugin2 = MyBatisPlugin::default();
+        plugin2.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut plugin2,
+            &IndexDoc {
+                path: mapper_path.into(),
+                text: mapper_src.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut plugin2,
+            &IndexDoc {
+                path: xml_path.into(),
+                text: complex_xml.into(),
+                symbols: Vec::new(),
+            },
+        );
+        xml_doc.text = complex_xml.into();
+
+        // Initiate rename directly from `status` inside `<when test="...@isNotBlank(status)">`
+        let x_idx = crate::text_util::LineIndex::new(complex_xml);
+        let ognl_status_off = complex_xml.find("isNotBlank(status)").unwrap() + "isNotBlank(".len() + 2;
+        let ognl_pos = x_idx.position(complex_xml, ognl_status_off);
+        let prep_xml = plugin2.prepare_rename(&xml_doc, ognl_pos).unwrap();
+        assert_eq!(prep_xml.placeholder.as_deref(), Some("status"));
+        let edits2 = plugin2.rename(&xml_doc, ognl_pos, "userStatus").unwrap();
+        let updated_complex_xml = apply_text_edits(
+            complex_xml,
+            &edits2.iter().find(|(p, _)| p == xml_path).unwrap().1,
+        );
+        assert!(updated_complex_xml.contains("test=\"userStatus != null &amp;&amp; userStatus.trim() != &quot;status&quot; and user.status != 'status'\""));
+        assert!(updated_complex_xml.contains("AND status = #{userStatus}"));
+        assert!(updated_complex_xml.contains("@org.apache.commons.lang3.StringUtils@isNotBlank(userStatus)"));
+        assert!(updated_complex_xml.contains("<foreach collection=\"userStatus\" item=\"status\" index=\"idx\""));
+        assert!(updated_complex_xml.contains("<if test=\"status != null\">#{status}</if>"));
+        assert!(updated_complex_xml.contains("<bind name=\"status\" value=\"'%' + userStatus + '%'\"/>"));
+        assert!(updated_complex_xml.contains("<if test=\"status != null\">AND pattern = #{status}</if>"));
+
+        // 3. Unsafe scenarios MUST be declined
+        let unsafe_xml_cases = [
+            // Malformed OGNL
+            r#"<select id="selectByStatus">SELECT 1 <if test="status == 'unclosed">#{status}</if></select>"#,
+            // Implicit _parameter in OGNL
+            r#"<select id="selectByStatus">SELECT 1 <if test="_parameter.containsKey('status')">#{status}</if></select>"#,
+            // Projection `.{`
+            r#"<select id="selectByStatus">SELECT 1 <if test="status.{id}.size() > 0">#{status}</if></select>"#,
+            // Unresolved include
+            r#"<select id="selectByStatus"><include refid="MissingFrag"/> WHERE status = #{status}</select>"#,
+            // Included fragment referencing `status`
+            r#"<sql id="Frag">AND status = #{status}</sql><select id="selectByStatus"><include refid="Frag"/></select>"#,
+            // Capture by foreach item `userStatus`
+            r#"<select id="selectByStatus"><foreach collection="user.items" item="userStatus">#{status}</foreach></select>"#,
+            // Conditional <bind name="status"> inside <if> followed by later reference
+            r#"<select id="selectByStatus"><if test="user != null"><bind name="status" value="'X'"/></if><if test="status != null">#{status}</if></select>"#,
+        ];
+
+        for body in unsafe_xml_cases {
+            let full_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mapper namespace=\"com.example.UserMapper\">\n{body}\n</mapper>"
+            );
+            mock.add_file(xml_path, &full_xml);
+            let mut p = MyBatisPlugin::default();
+            p.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+            let _ = <MyBatisPlugin as DocumentIndexer>::index(
+                &mut p,
+                &IndexDoc {
+                    path: mapper_path.into(),
+                    text: mapper_src.into(),
+                    symbols: Vec::new(),
+                },
+            );
+            let _ = <MyBatisPlugin as DocumentIndexer>::index(
+                &mut p,
+                &IndexDoc {
+                    path: xml_path.into(),
+                    text: full_xml,
+                    symbols: Vec::new(),
+                },
+            );
+            assert!(
+                p.rename(&mapper_doc, p_pos, "userStatus").is_err(),
+                "expected unsafe rename to be declined for XML case: {body}"
+            );
+        }
+
+        // Mapper-side collision & inline SQL annotation decline
+        let colliding_mapper = r#"package com.example;
+import org.apache.ibatis.annotations.*;
+@Mapper
+public interface UserMapper {
+    List<Integer> selectByStatus(@Param("status") String status, @Param("userStatus") String userStatus);
+}"#;
+        mock.add_file(mapper_path, colliding_mapper);
+        mock.add_file(xml_path, repro_xml);
+        let mut p_col = MyBatisPlugin::default();
+        p_col.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut p_col,
+            &IndexDoc {
+                path: mapper_path.into(),
+                text: colliding_mapper.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let c_idx = crate::text_util::LineIndex::new(colliding_mapper);
+        let c_pos = c_idx.position(colliding_mapper, colliding_mapper.find("@Param(\"status\")").unwrap() + 8);
+        assert!(p_col.rename(&ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: colliding_mapper.into(),
+        }, c_pos, "userStatus").is_err());
+
+        let annotated_mapper = r#"package com.example;
+import org.apache.ibatis.annotations.*;
+@Mapper
+public interface UserMapper {
+    @Select("SELECT id FROM sys_user WHERE status = #{status}")
+    List<Integer> selectByStatus(@Param("status") String status);
+}"#;
+        mock.add_file(mapper_path, annotated_mapper);
+        let mut p_ann = MyBatisPlugin::default();
+        p_ann.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let _ = <MyBatisPlugin as DocumentIndexer>::index(
+            &mut p_ann,
+            &IndexDoc {
+                path: mapper_path.into(),
+                text: annotated_mapper.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let a_idx = crate::text_util::LineIndex::new(annotated_mapper);
+        let a_pos = a_idx.position(annotated_mapper, annotated_mapper.find("@Param(\"status\")").unwrap() + 8);
+        assert!(p_ann.rename(&ProviderDoc {
+            path: mapper_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: annotated_mapper.into(),
+        }, a_pos, "userStatus").is_err());
     }
 }
