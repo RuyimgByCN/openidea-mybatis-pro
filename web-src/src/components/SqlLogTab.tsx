@@ -34,8 +34,14 @@ export function SqlLogTab({
 
   useEffect(() => {
     if (!pendingPayload) return;
-    if (typeof pendingPayload.rawLog === "string" && pendingPayload.rawLog) {
-      setRawLog(pendingPayload.rawLog);
+    const rawFromPayload =
+      typeof pendingPayload.rawLog === "string"
+        ? pendingPayload.rawLog
+        : typeof pendingPayload.raw === "string"
+          ? pendingPayload.raw
+          : "";
+    if (rawFromPayload) {
+      setRawLog(rawFromPayload);
     }
     if (Array.isArray(pendingPayload.entries) && pendingPayload.entries.length > 0) {
       setEntries(pendingPayload.entries as ParsedSqlLogDto[]);

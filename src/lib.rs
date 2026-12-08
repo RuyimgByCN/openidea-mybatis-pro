@@ -188,6 +188,7 @@ pub struct MyBatisPlugin {
     live_console_runs: BTreeMap<String, VecDeque<String>>,
     live_console_entries: VecDeque<LiveConsoleSqlEntry>,
     pending_panel_action: Option<Value>,
+    panel_ready: bool,
     last_project_root: Option<String>,
     storage_loaded: bool,
 }
@@ -608,15 +609,10 @@ impl MyBatisPlugin {
         let model = self.cache.get_or_init(root);
         let m_count = model.mapper_count();
         let x_count = model.xml_count();
-        let label = if m_count > 0 || x_count > 0 {
-            format!("MyBatis ({m_count}/{x_count})")
-        } else {
-            "MyBatis".into()
-        };
         host::set_status_item(
             STATUS_BAR_ID,
             &StatusItem {
-                text: label,
+                text: String::new(),
                 tooltip: Some(format!(
                     "MyBatisCodeHelperPro — {m_count} Mappers, {x_count} XML files"
                 )),
@@ -726,6 +722,7 @@ impl MyBatisPlugin {
             .map(|t| {
                 json!({
                     "name": t.name,
+                    "schema": t.schema,
                     "dialect": t.dialect,
                     "comment": t.comment,
                     "source": t.source,
@@ -769,9 +766,13 @@ impl MyBatisPlugin {
         })
     }
 
-    fn post_panel_init(&mut self, root: &str) {
+    fn post_panel_init_with_consume(&mut self, root: &str, consume_pending: bool) {
         let snapshot = self.build_snapshot(root);
-        let pending = self.pending_panel_action.take();
+        let pending = if consume_pending {
+            self.pending_panel_action.take()
+        } else {
+            self.pending_panel_action.clone()
+        };
         let payload = json!({
             "op": "init",
             "locale": effective_locale(),
@@ -781,6 +782,10 @@ impl MyBatisPlugin {
         let _ = host::post_view_message("mybatis-pro", &payload.to_string());
     }
 
+    fn post_panel_init(&mut self, root: &str) {
+        self.post_panel_init_with_consume(root, true);
+    }
+
     fn open_panel_tab(&mut self, tab: &str, payload: Option<Value>, ctx: &Invocation) {
         self.pending_panel_action = Some(json!({
             "tab": tab,
@@ -788,7 +793,8 @@ impl MyBatisPlugin {
         }));
         let _ = host::reveal_view("mybatis-pro");
         let root = self.ensure_project_scanned(Some(ctx));
-        self.post_panel_init(&root);
+        let consume = self.panel_ready;
+        self.post_panel_init_with_consume(&root, consume);
     }
 
     fn handle_rpc(&mut self, method: &str, params: &Value, ctx: &Invocation) -> Result<Value, Error> {
@@ -1797,7 +1803,7 @@ impl Plugin for MyBatisPlugin {
                 );
                 let entries = convert_mybatis_logs(&raw, dialect);
                 if entries.is_empty() {
-                    self.open_panel_tab("sqllog", Some(json!({ "raw": raw })), ctx);
+                    self.open_panel_tab("sqllog", Some(json!({ "rawLog": raw })), ctx);
                     return Ok(None);
                 }
                 let combined = entries
@@ -1888,7 +1894,7 @@ impl Plugin for MyBatisPlugin {
                 let mode = host::setting_string("xmlFormatMode")
                     .map(|s| crate::formatter::XmlFormatMode::from_str_loose(&s))
                     .unwrap_or(crate::formatter::XmlFormatMode::Full);
-                let ctx_paths = parse_context_paths(arg);
+                let ctx_paths = resolve_context_paths(ctx, arg);
                 let focused_path = ctx.editor().map(|e| e.path());
                 if let Some(target_path) = ctx_paths.first()
                     && focused_path.as_deref() != Some(target_path.as_str())
@@ -2147,7 +2153,7 @@ impl Plugin for MyBatisPlugin {
                 let proj = self
                     .resolve_project(Some(ctx))
                     .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
-                let ctx_paths = parse_context_paths(arg);
+                let ctx_paths = resolve_context_paths(ctx, arg);
                 let (ed_path, ed_text, ed_lang) = if let Some(p) = ctx_paths.first() {
                     let text = proj.read_file(p)?;
                     (p.clone(), text, detect_language_from_path(p).to_owned())
@@ -2202,7 +2208,7 @@ impl Plugin for MyBatisPlugin {
                 let proj = self
                     .resolve_project(Some(ctx))
                     .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
-                let ctx_paths = parse_context_paths(arg);
+                let ctx_paths = resolve_context_paths(ctx, arg);
                 let sql_path = ctx_paths
                     .into_iter()
                     .find(|p| detect_language_from_path(p) == "sql")
@@ -2289,7 +2295,7 @@ impl Plugin for MyBatisPlugin {
                     host::open_location(path, line, 0)?;
                     return Ok(None);
                 }
-                let ctx_paths = parse_context_paths(arg);
+                let ctx_paths = resolve_context_paths(ctx, arg);
                 if let Some(target_path) = ctx_paths.first()
                     && ctx.editor().map(|e| e.path()).as_deref() != Some(target_path.as_str())
                     && let Some(proj) = self.resolve_project(Some(ctx))
@@ -2330,13 +2336,34 @@ impl Plugin for MyBatisPlugin {
                     let root = self.ensure_doc_model(&ed_path, &ed_lang, &doc.text);
                     let model = self.cache.get_or_init(&root);
                     let pdoc = ProviderDoc {
-                        path: ed_path,
-                        language: ed_lang,
+                        path: ed_path.clone(),
+                        language: ed_lang.clone(),
                         version: doc.version,
                         text: doc.text,
                     };
                     if let Some(loc) = provide_definition(model, &pdoc, caret).into_iter().next() {
                         host::open_location(&loc.path, loc.range.start.line, loc.range.start.character)?;
+                    } else {
+                        let fallback = if ed_lang == "xml" {
+                            model.file_xml(&ed_path).and_then(|x| {
+                                model
+                                    .mappers_for_fqn(&x.namespace)
+                                    .into_iter()
+                                    .next()
+                                    .map(|m| (m.path.clone(), m.line))
+                            })
+                        } else {
+                            model.file_mappers(&ed_path).first().and_then(|m| {
+                                model
+                                    .xmls_for_namespace(&m.fqn)
+                                    .into_iter()
+                                    .next()
+                                    .map(|x| (x.path.clone(), x.namespace_range.start.line))
+                            })
+                        };
+                        if let Some((dest_path, dest_line)) = fallback {
+                            host::open_location(&dest_path, dest_line, 0)?;
+                        }
                     }
                 }
                 Ok(None)
@@ -2565,10 +2592,10 @@ impl Plugin for MyBatisPlugin {
                         let prop = snake_to_camel(&c.column);
                         let (sql_ty, _, _) = parse_sql_type_str(&c.type_name);
                         let _ = sql_type_to_java(&sql_ty, None, None);
+                        let jdbc_ty = sql_type_to_mybatis_jdbc_type(&sql_ty);
                         format!(
-                            "<{tag} column=\"{}\" property=\"{prop}\" jdbcType=\"{}\"/>",
-                            c.column,
-                            sql_ty.to_ascii_uppercase()
+                            "<{tag} column=\"{}\" property=\"{prop}\" jdbcType=\"{jdbc_ty}\"/>",
+                            c.column
                         )
                     })
                     .collect();
@@ -2689,6 +2716,7 @@ impl Views for MyBatisPlugin {
         {
             let op = msg["op"].as_str().unwrap_or("");
             if op == "ready" {
+                self.panel_ready = true;
                 let root = self.ensure_project_scanned(Some(ctx));
                 self.post_panel_init(&root);
             } else if op == "rpc" {
@@ -3104,6 +3132,45 @@ fn apply_single_edit(text: &str, edit: &openidea_plugin::TextEdit) -> String {
     };
     let mut out = text.to_owned();
     out.replace_range(s..e, &edit.text);
+    out
+}
+
+fn sql_type_to_mybatis_jdbc_type(sql_type: &str) -> &'static str {
+    let base = sql_type
+        .split('(')
+        .next()
+        .unwrap_or(sql_type)
+        .trim()
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "INT" | "INT4" | "INTEGER" | "MEDIUMINT" => "INTEGER",
+        "BIGINT" | "INT8" => "BIGINT",
+        "SMALLINT" | "INT2" => "SMALLINT",
+        "TINYINT" => "TINYINT",
+        "BIT" | "BOOL" | "BOOLEAN" => "BIT",
+        "DECIMAL" | "NUMERIC" | "NUMBER" => "DECIMAL",
+        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" => "DOUBLE",
+        "FLOAT" | "FLOAT4" | "REAL" => "FLOAT",
+        "DATE" => "DATE",
+        "TIME" => "TIME",
+        "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ" => "TIMESTAMP",
+        "TEXT" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" => "LONGVARCHAR",
+        "CLOB" => "CLOB",
+        "BLOB" | "LONGBLOB" | "MEDIUMBLOB" | "BYTEA" | "VARBINARY" | "BINARY" => "BLOB",
+        "CHAR" | "NCHAR" => "CHAR",
+        "NVARCHAR" | "NCHAR VARYING" => "NVARCHAR",
+        "VARCHAR" | "VARCHAR2" | "CHARACTER VARYING" | "JSON" | "JSONB" => "VARCHAR",
+        _ => "VARCHAR",
+    }
+}
+
+fn resolve_context_paths(ctx: &Invocation, arg: Option<&str>) -> Vec<String> {
+    let mut out = parse_context_paths(arg);
+    for p in ctx.selected_paths() {
+        if !p.trim().is_empty() && !out.iter().any(|x| x == &p) {
+            out.push(p);
+        }
+    }
     out
 }
 
@@ -6454,5 +6521,81 @@ public interface UserMapper {
             version: 1,
             text: annotated_mapper.into(),
         }, a_pos, "userStatus").is_err());
+    }
+
+    #[test]
+    fn status_bar_icon_only_jdbctype_mapping_jump_fallback_and_cold_panel_pending() {
+        let manifest = include_str!("../plugin.toml");
+        let sb_section = manifest
+            .split("[[contributes.statusBar]]")
+            .nth(1)
+            .and_then(|s| s.split("\n[").next())
+            .expect("statusBar section");
+        assert!(sb_section.contains("icon = \"icons/mybatis.svg\""));
+        assert!(sb_section.contains("iconDark = \"icons/mybatis_dark.svg\""));
+        assert!(!sb_section.contains("\ntext ="));
+        assert!(manifest.contains("menu = \"runConsole.toolbar\""));
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "clipboard",
+            "ui.notify",
+        ]);
+        seed_mybatis_project(&mock);
+        let mapper_path = "/project/src/main/java/com/example/mapper/SysUserMapper.java";
+        let xml_path = "/project/src/main/resources/mapper/SysUserMapper.xml";
+        mock.open_editor(mapper_path, "java", SAMPLE_MAPPER_JAVA, &[(0, 0, 0, 0)]);
+
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        let sb = mock.status_items().get(STATUS_BAR_ID).cloned().expect("status item");
+        assert_eq!(sb.text, "", "status bar item must stay icon-only with empty text");
+        assert!(sb.tooltip.as_deref().is_some_and(|t| t.contains("MyBatisCodeHelperPro")));
+
+        // Cold panel open_panel_tab retains pending_panel_action until View `ready`
+        plugin
+            .run_command(
+                "console-link-restore-sql",
+                &inv,
+                Some(r#"{"text":"==>  Preparing: SELECT 1 FROM sys_user"}"#),
+            )
+            .unwrap();
+        assert!(plugin.pending_panel_action.is_some());
+        plugin
+            .handle("mybatis-pro", ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .unwrap();
+        assert!(plugin.pending_panel_action.is_none());
+        let (_, init_raw) = mock.view_messages().last().cloned().unwrap();
+        let init_val: Value = serde_json::from_str(&init_raw).unwrap();
+        assert_eq!(init_val["pending"]["tab"], "sqllog");
+        assert!(
+            init_val["pending"]["payload"]["rawLog"]
+                .as_str()
+                .is_some_and(|s| s.contains("SELECT 1 FROM sys_user"))
+        );
+
+        // `jump-to-counterpart` falls back to counterpart file when caret is on line 0
+        plugin.run_command("jump-to-counterpart", &inv, None).unwrap();
+        assert!(mock.opened_locations().iter().any(|(p, _, _)| p == xml_path));
+
+        // `copy-db-column-result-mapping` maps INT -> INTEGER and DATETIME -> TIMESTAMP
+        plugin
+            .run_command(
+                "copy-db-column-result-mapping",
+                &inv,
+                Some(
+                    r#"{"columns":[
+                        {"sourceId":"mysql-1","schema":"app","table":"sys_user","column":"age","typeName":"INT(11)","nullable":true,"primaryKey":false,"foreignKey":false,"driver":"mysql"},
+                        {"sourceId":"mysql-1","schema":"app","table":"sys_user","column":"created_at","typeName":"DATETIME","nullable":true,"primaryKey":false,"foreignKey":false,"driver":"mysql"}
+                    ]}"#,
+                ),
+            )
+            .unwrap();
+        let clip = mock.clipboard().unwrap();
+        assert!(clip.contains("jdbcType=\"INTEGER\""), "unexpected mapping: {clip}");
+        assert!(clip.contains("jdbcType=\"TIMESTAMP\""), "unexpected mapping: {clip}");
     }
 }
