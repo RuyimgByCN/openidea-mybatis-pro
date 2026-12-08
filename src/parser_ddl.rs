@@ -109,6 +109,8 @@ fn parse_create_table(
     Some(DdlTable {
         name,
         schema,
+        source_id: None,
+        catalog: None,
         dialect,
         comment: table_comment,
         source: source.to_owned(),

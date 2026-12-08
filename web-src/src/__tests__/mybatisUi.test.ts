@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { BridgeClient } from "../bridge";
+import { resolveTableDataTarget } from "../components/CodeGenTab";
 import { getStrings, isZhLocale } from "../i18n";
-import { DEMO_SNAPSHOT } from "../types";
+import { DEMO_SNAPSHOT, type DdlTableDto } from "../types";
 
 describe("MyBatisCodeHelperPro WebView", () => {
   it("resolves English and Chinese localization strings", () => {
@@ -110,5 +111,55 @@ describe("MyBatisCodeHelperPro WebView", () => {
     });
     expect(opened.opened).toBe(true);
     expect(methods).toEqual(["getLiveConsoleLogs", "openInDbConsole"]);
+  });
+
+  it("uses table sourceId/catalog/schema instead of leaking dropdown sourceId across connections", () => {
+    const tableWithSourceId: DdlTableDto = {
+      name: "orders",
+      schema: "app",
+      sourceId: "src-b",
+      catalog: "shop_b",
+      dialect: "postgresql",
+      comment: "",
+      source: "live-db:src-b",
+      columns: [],
+    };
+    expect(resolveTableDataTarget(tableWithSourceId, "src-a", "schema_a")).toEqual({
+      sourceId: "src-b",
+      catalog: "shop_b",
+      schema: "app",
+      table: "orders",
+    });
+
+    const legacyLiveTable: DdlTableDto = {
+      name: "orders",
+      schema: null,
+      dialect: "postgresql",
+      comment: "",
+      source: "live-db:src-b",
+      columns: [],
+    };
+    expect(resolveTableDataTarget(legacyLiveTable, "src-a", "schema_a")).toEqual({
+      sourceId: "src-b",
+      catalog: undefined,
+      schema: undefined,
+      table: "orders",
+    });
+
+    const sameSourceTable: DdlTableDto = {
+      name: "users",
+      schema: null,
+      sourceId: "src-a",
+      dialect: "mysql",
+      comment: "",
+      source: "live-db:src-a",
+      columns: [],
+    };
+    expect(resolveTableDataTarget(sameSourceTable, "src-a", "schema_a")).toEqual({
+      sourceId: "src-a",
+      catalog: undefined,
+      schema: "schema_a",
+      table: "users",
+    });
   });
 });

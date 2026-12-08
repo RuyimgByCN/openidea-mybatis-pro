@@ -374,6 +374,10 @@ pub struct ForeignKeyRef {
 pub struct DdlTable {
     pub name: String,
     pub schema: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub catalog: Option<String>,
     pub dialect: SqlDialect,
     pub comment: String,
     pub source: String,
@@ -1067,6 +1071,8 @@ impl MyBatisProjectModel {
                     DdlTable {
                         name: entity.table_name.clone(),
                         schema: None,
+                        source_id: None,
+                        catalog: None,
                         dialect: SqlDialect::MySql,
                         comment: entity.comment.clone(),
                         source: "entity-inferred".to_string(),

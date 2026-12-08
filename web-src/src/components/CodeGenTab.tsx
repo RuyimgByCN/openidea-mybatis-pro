@@ -1,8 +1,31 @@
 import { useEffect, useState } from "react";
 import { bridge } from "../bridge";
-import type { ConnectedDataSourceDto, GeneratedArtifactDto, ProjectSnapshot } from "../types";
+import type { ConnectedDataSourceDto, DdlTableDto, GeneratedArtifactDto, ProjectSnapshot } from "../types";
 
 type SubMode = "crud" | "method" | "java2ddl" | "sql2mybatis" | "join" | "testcase" | "mock";
+
+export function resolveTableDataTarget(
+  tbl: DdlTableDto,
+  fallbackSourceId: string,
+  fallbackSchema: string,
+): { sourceId?: string; catalog?: string; schema?: string; table: string } {
+  const tableSourceId =
+    tbl.sourceId?.trim() ||
+    (tbl.source.startsWith("live-db:") ? tbl.source.slice("live-db:".length).trim() : "");
+  const trimmedFallbackSourceId = fallbackSourceId.trim();
+  const sourceId = tableSourceId || trimmedFallbackSourceId || undefined;
+  const catalog = tbl.catalog?.trim() || undefined;
+  const canUseFallbackSchema =
+    !tableSourceId || !trimmedFallbackSourceId || tableSourceId === trimmedFallbackSourceId;
+  const schema =
+    tbl.schema?.trim() || (canUseFallbackSchema ? fallbackSchema.trim() || undefined : undefined);
+  return {
+    sourceId,
+    catalog,
+    schema,
+    table: tbl.name,
+  };
+}
 
 export function CodeGenTab({
   snapshot,
@@ -276,14 +299,13 @@ export function CodeGenTab({
 
   const selectedTableObj = snapshot.tables.find((t) => t.name === selectedTable);
 
-  const openTableData = async (tbl: typeof selectedTableObj) => {
+  const openTableData = async (tbl: DdlTableDto | undefined) => {
     if (!tbl) return;
     try {
-      await bridge.rpc("openDbTableData", {
-        sourceId: selectedSourceId || undefined,
-        schema: tbl.schema ?? (selectedSchema || undefined),
-        table: tbl.name,
-      });
+      await bridge.rpc(
+        "openDbTableData",
+        resolveTableDataTarget(tbl, selectedSourceId, selectedSchema),
+      );
       onToast(isZh ? `已打开表 ${tbl.name} 数据视图` : `Opened table data for ${tbl.name}`);
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
@@ -409,7 +431,7 @@ export function CodeGenTab({
                   : `Generate Selected (${selectedDbTables.length})`}
               </button>
             )}
-            {selectedTableObj?.source.startsWith("live-db:") && (
+            {(selectedTableObj?.sourceId || selectedTableObj?.source.startsWith("live-db:")) && (
               <button className="mb-btn" onClick={() => openTableData(selectedTableObj)}>
                 {isZh ? "查看表数据" : "Open Table Data"}
               </button>

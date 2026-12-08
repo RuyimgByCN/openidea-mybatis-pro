@@ -723,6 +723,8 @@ impl MyBatisPlugin {
                 json!({
                     "name": t.name,
                     "schema": t.schema,
+                    "sourceId": t.source_id,
+                    "catalog": t.catalog,
                     "dialect": t.dialect,
                     "comment": t.comment,
                     "source": t.source,
@@ -1570,12 +1572,44 @@ impl MyBatisPlugin {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::Invalid("Missing `table`".into()))?;
-                let source_id =
-                    self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let explicit_source_id = params["sourceId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cached_live = if let Some(sid) = explicit_source_id {
+                    self.live_db_tables.iter().find(|t| {
+                        t.name.eq_ignore_ascii_case(table)
+                            && t.source_id.as_deref() == Some(sid)
+                    })
+                } else {
+                    self.live_db_tables
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(table))
+                };
+                let source_id = self.resolve_source_id_for_query(
+                    &proj,
+                    explicit_source_id
+                        .or_else(|| cached_live.and_then(|t| t.source_id.as_deref())),
+                )?;
+                let matching_live = cached_live
+                    .filter(|t| t.source_id.as_deref() == Some(source_id.as_str()));
+                let catalog = params["catalog"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| matching_live.and_then(|t| t.catalog.clone()));
+                let schema = params["schema"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| matching_live.and_then(|t| t.schema.clone()))
+                    .unwrap_or_default();
                 let tbl_ref = DatabaseTableRef {
                     source_id: source_id.clone(),
-                    catalog: params["catalog"].as_str().map(str::to_owned),
-                    schema: params["schema"].as_str().unwrap_or("").to_owned(),
+                    catalog,
+                    schema,
                     table: table.to_owned(),
                 };
                 open_database_table_data(&proj, &tbl_ref)?;
@@ -6597,5 +6631,140 @@ public interface UserMapper {
         let clip = mock.clipboard().unwrap();
         assert!(clip.contains("jdbcType=\"INTEGER\""), "unexpected mapping: {clip}");
         assert!(clip.contains("jdbcType=\"TIMESTAMP\""), "unexpected mapping: {clip}");
+    }
+
+    #[test]
+    fn open_db_table_data_preserves_table_source_id_catalog_and_schema_across_multiple_sources() {
+        use openidea_plugin::{
+            ConnectedDataSource, DatabaseColumn, DatabaseTableSchema, DatabaseTableSummary,
+        };
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "database.schema",
+            "database.query",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.set_connected_data_sources(
+            "/project",
+            vec![
+                ConnectedDataSource {
+                    source_id: "src-a".into(),
+                    name: "SourceA".into(),
+                    driver: "mysql".into(),
+                    database: Some("shop_a".into()),
+                },
+                ConnectedDataSource {
+                    source_id: "src-b".into(),
+                    name: "SourceB".into(),
+                    driver: "postgresql".into(),
+                    database: Some("shop_b".into()),
+                },
+            ],
+        );
+        mock.set_database_schemas("/project", "src-a", vec!["public_a".into()]);
+        mock.set_database_tables("/project", "src-a", "public_a", vec![]);
+        mock.set_database_schemas("/project", "src-b", vec!["app".into()]);
+        mock.set_database_tables(
+            "/project",
+            "src-b",
+            "app",
+            vec![DatabaseTableSummary {
+                name: "orders".into(),
+                kind: "table".into(),
+                comment: Some("Orders".into()),
+            }],
+        );
+        mock.set_database_table_schema(
+            "/project",
+            &DatabaseTableRef {
+                source_id: "src-b".into(),
+                catalog: Some("shop_b".into()),
+                schema: "app".into(),
+                table: "orders".into(),
+            },
+            DatabaseTableSchema {
+                columns: vec![DatabaseColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    primary_key: true,
+                    default_value: None,
+                    comment: Some("PK".into()),
+                }],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                comment: Some("Orders".into()),
+            },
+        );
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({ "op": "rpc", "id": 1, "method": "syncLiveSchemas", "params": {} })
+                        .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+        let (_, raw_sync) = mock.view_messages().last().cloned().unwrap();
+        let sync_res: Value = serde_json::from_str(&raw_sync).unwrap();
+        assert_eq!(sync_res["ok"], true, "syncLiveSchemas failed: {sync_res}");
+        let snap_tables = sync_res["data"]["snapshot"]["tables"].as_array().unwrap();
+        let orders = snap_tables.iter().find(|t| t["name"] == "orders").unwrap();
+        assert_eq!(orders["sourceId"], "src-b");
+        assert_eq!(orders["catalog"], "shop_b");
+        assert_eq!(orders["schema"], "app");
+        assert_eq!(orders["source"], "live-db:src-b");
+
+        // Omitting `sourceId` falls back to `orders`'s own cached `source_id` / `catalog` / `schema`
+        // rather than failing due to multiple connected sources or picking `src-a`.
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 2,
+                        "method": "openDbTableData",
+                        "params": { "table": "orders" }
+                    })
+                    .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                "mybatis-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 3,
+                        "method": "openDbTableData",
+                        "params": { "sourceId": "src-b", "schema": "app", "table": "orders" }
+                    })
+                    .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+
+        let opened = mock.opened_db_tables();
+        assert_eq!(opened.len(), 2);
+        for (root, tbl_ref) in &opened {
+            assert_eq!(root, "/project");
+            assert_eq!(tbl_ref.source_id, "src-b");
+            assert_eq!(tbl_ref.catalog.as_deref(), Some("shop_b"));
+            assert_eq!(tbl_ref.schema, "app");
+            assert_eq!(tbl_ref.table, "orders");
+        }
     }
 }

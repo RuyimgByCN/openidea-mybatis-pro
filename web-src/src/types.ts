@@ -59,6 +59,8 @@ export interface EntityDto {
 export interface DdlTableDto {
   name: string;
   schema?: string | null;
+  sourceId?: string | null;
+  catalog?: string | null;
   dialect: string;
   comment: string;
   source: string;

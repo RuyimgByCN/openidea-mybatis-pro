@@ -186,12 +186,16 @@ pub fn table_schema_to_ddl_table(
         })
         .collect();
 
+    let source_id = (!source_label.trim().is_empty()).then(|| source_label.trim().to_owned());
+
     DdlTable {
         name: table_name.to_owned(),
         schema: schema_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        source_id,
+        catalog: None,
         dialect,
         comment: schema.comment.clone().unwrap_or_default(),
         source: format!("live-db:{source_label}"),
@@ -232,13 +236,16 @@ pub fn inspect_database_table(
     } else {
         Some(table_ref.schema.as_str())
     };
-    Ok(table_schema_to_ddl_table(
+    let mut ddl = table_schema_to_ddl_table(
         &table_ref.table,
         schema_name,
         driver,
         source_label,
         &schema,
-    ))
+    );
+    ddl.source_id = Some(table_ref.source_id.clone());
+    ddl.catalog = table_ref.catalog.clone().filter(|c| !c.trim().is_empty());
+    Ok(ddl)
 }
 
 /// Opens the IDE's native Query Console for `source_id` (API 1.21 `database.schema`).

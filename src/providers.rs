@@ -1959,6 +1959,8 @@ pub fn provide_file_actions(
                 let resolved_table = table.clone().unwrap_or_else(|| DdlTable {
                     name: camel_name_from_mapper(&mapper.simple_name),
                     schema: None,
+                    source_id: None,
+                    catalog: None,
                     dialect: SqlDialect::MySql,
                     comment: String::new(),
                     source: "inferred".into(),

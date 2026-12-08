@@ -1284,6 +1284,8 @@ pub fn build_join_query(
         let dummy_join = DdlTable {
             name: spec.join_table.clone(),
             schema: None,
+            source_id: None,
+            catalog: None,
             dialect,
             comment: String::new(),
             source: "inferred".into(),
