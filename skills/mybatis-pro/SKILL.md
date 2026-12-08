@@ -22,3 +22,6 @@ When working in a Java or Kotlin project that uses MyBatis, MyBatis-Plus, MyBati
 
 5. **Restore Console SQL Logs**
    - When debugging runtime SQL failures from logs containing `==> Preparing:` and `==> Parameters:`, call `ruyimg_mybatis_pro__convert_mybatis_log` to reconstruct formatted executable SQL.
+
+6. **Verify or Run Evaluated SQL on a Connected Data Source**
+   - When the user wants to test a MyBatis XML statement, dynamic SQL snippet, or restored log SQL against a connected database, call `ruyimg_mybatis_pro__execute_mybatis_sql` (`sourceId` optional when only one data source is connected; use `namespace`/`statementId` + `params`, `xmlSnippet` + `params`, or direct `sql`).

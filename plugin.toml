@@ -83,7 +83,8 @@ title = "MyBatis Statements"
 
 [[contributes.statusBar]]
 id = "mybatis-status"
-text = "MyBatis"
+icon = "icons/mybatis.svg"
+iconDark = "icons/mybatis_dark.svg"
 tooltip = "MyBatisCodeHelperPro — Mappers, CodeGen & SQL Log"
 command = "open"
 align = "right"
@@ -333,7 +334,6 @@ category = "MyBatisCodeHelperPro › Database"
 id = "sync-entity-with-db"
 title = "MyBatis: Sync Entity with Live DB Table"
 category = "MyBatisCodeHelperPro › Database"
-when = "editorLang == java || editorLang == kotlin"
 
 [[contributes.commands]]
 id = "generate-crud-from-sql-file"
@@ -349,7 +349,6 @@ category = "MyBatisCodeHelperPro › SQL Log"
 id = "format-mapper-xml"
 title = "MyBatis: Format Mapper XML"
 category = "MyBatisCodeHelperPro › Refactor"
-when = "editorLang == xml"
 
 [[contributes.commands]]
 id = "export-ai-skill"
@@ -581,6 +580,10 @@ when = "resourceExtname == .xml && !resourceIsDir"
 menu = "openIn"
 command = "jump-to-counterpart"
 when = "(resourceExtname == .java || resourceExtname == .kt || resourceExtname == .xml) && !resourceIsDir"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "open-sql-log"
 
 # --- Keymaps ---
 

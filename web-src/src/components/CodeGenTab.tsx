@@ -274,6 +274,22 @@ export function CodeGenTab({
     }
   };
 
+  const selectedTableObj = snapshot.tables.find((t) => t.name === selectedTable);
+
+  const openTableData = async (tbl: typeof selectedTableObj) => {
+    if (!tbl) return;
+    try {
+      await bridge.rpc("openDbTableData", {
+        sourceId: selectedSourceId || undefined,
+        schema: tbl.schema ?? (selectedSchema || undefined),
+        table: tbl.name,
+      });
+      onToast(isZh ? `已打开表 ${tbl.name} 数据视图` : `Opened table data for ${tbl.name}`);
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
     <>
       <div className="mb-row">
@@ -391,6 +407,11 @@ export function CodeGenTab({
                 {isZh
                   ? `生成已选 (${selectedDbTables.length} 张表)`
                   : `Generate Selected (${selectedDbTables.length})`}
+              </button>
+            )}
+            {selectedTableObj?.source.startsWith("live-db:") && (
+              <button className="mb-btn" onClick={() => openTableData(selectedTableObj)}>
+                {isZh ? "查看表数据" : "Open Table Data"}
               </button>
             )}
             <button className="mb-btn" onClick={() => runBatchCrud()}>{isZh ? "批量生成全部表 CRUD" : "Batch All Tables"}</button>
