@@ -1,0 +1,19 @@
+openidea-mybatis-pro
+Copyright 2026 RuyimgByCN
+
+This product includes software compiled against and linked with the OpenIDEA
+Plugin SDK (`openidea-plugin`, https://github.com/l0ng-ai/openidea, v0.1.60),
+licensed under the Apache License 2.0.
+Copyright 2026 OpenIDEA contributors
+
+This product compiles in Rust ecosystem crates (such as `serde` and `serde_json`,
+https://github.com/serde-rs/serde, https://github.com/serde-rs/json),
+dual-licensed under the Apache License 2.0 and MIT License.
+
+Its feature set is inspired by MyBatis productivity workflows (`MyBatisCodeHelperPro`).
+This plugin is an independent clean-room Rust/WebAssembly implementation for
+OpenIDEA and is not affiliated with, endorsed by, or sponsored by JetBrains s.r.o.
+or third-party trademark holders.
+
+OpenIDEA is not affiliated with, endorsed by or sponsored by JetBrains s.r.o.
+IntelliJ and IntelliJ IDEA are trademarks of JetBrains s.r.o.
