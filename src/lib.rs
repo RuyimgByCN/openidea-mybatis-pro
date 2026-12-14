@@ -73,10 +73,10 @@ use openidea_plugin::providers::{
     ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
-use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
 use openidea_plugin::{
     ContentDiff, ContentTab, Context, DatabaseTableRef, Error, Event, EventKind, Invocation,
-    Location, McpProvider, NotificationLevel, PickItem, Plugin, Position, Project, Range,
+    Location, McpProvider, NewTask, NotificationLevel, PickItem, Plugin, Position, Project, Range,
     RunOutputEvent, StatusItem, TextEdit, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,8 @@ const STORAGE_CUSTOM_TEMPLATES: &str = "mybatis.customTemplates";
 const STORAGE_AI_PROMPTS: &str = "mybatis.aiPrompts";
 const STORAGE_CONSOLE_HIGHLIGHT: &str = "mybatis.consoleHighlightOverride";
 const STATUS_BAR_ID: &str = "mybatis-status";
+const VIEW_ID: &str = "mybatis-pro";
+const VIEW_WEB_TAB: &str = "mybatis-tab";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,7 +190,10 @@ pub struct MyBatisPlugin {
     live_console_runs: BTreeMap<String, VecDeque<String>>,
     live_console_entries: VecDeque<LiveConsoleSqlEntry>,
     pending_panel_action: Option<Value>,
+    pending_web_tab_actions: BTreeMap<String, Value>,
+    last_error_count: usize,
     panel_ready: bool,
+    open_web_tabs: Vec<String>,
     last_project_root: Option<String>,
     storage_loaded: bool,
 }
@@ -609,6 +614,8 @@ impl MyBatisPlugin {
         let model = self.cache.get_or_init(root);
         let m_count = model.mapper_count();
         let x_count = model.xml_count();
+        let badge = (self.last_error_count > 0).then(|| self.last_error_count.to_string());
+        let _ = host::set_view_badge(VIEW_ID, badge.as_deref());
         host::set_status_item(
             STATUS_BAR_ID,
             &StatusItem {
@@ -619,6 +626,19 @@ impl MyBatisPlugin {
                 command: Some("open".into()),
             },
         );
+    }
+
+    fn refresh_error_badge(&mut self, root: &str) {
+        let model = self.cache.get_or_init(root);
+        if model.scanned {
+            self.last_error_count = inspect_project(model, None)
+                .into_iter()
+                .filter(|i| i.severity == "error")
+                .count();
+        } else {
+            self.last_error_count = 0;
+        }
+        self.update_status_bar(root);
     }
 
     fn build_snapshot(&mut self, root: &str) -> Value {
@@ -635,6 +655,7 @@ impl MyBatisPlugin {
 
         let model = self.cache.get_or_init(root);
         let mut issues = inspect_project(model, None);
+        self.last_error_count = issues.iter().filter(|i| i.severity == "error").count();
         issues.truncate(MAX_SNAPSHOT_ITEMS);
 
         let mappers: Vec<Value> = model
@@ -780,8 +801,12 @@ impl MyBatisPlugin {
             "locale": effective_locale(),
             "pending": pending,
             "snapshot": snapshot,
-        });
-        let _ = host::post_view_message("mybatis-pro", &payload.to_string());
+        })
+        .to_string();
+        let _ = host::post_view_message(VIEW_ID, &payload);
+        for key in &self.open_web_tabs {
+            let _ = host::post_tab_message(VIEW_WEB_TAB, key, &payload);
+        }
     }
 
     fn post_panel_init(&mut self, root: &str) {
@@ -793,10 +818,47 @@ impl MyBatisPlugin {
             "tab": tab,
             "payload": payload,
         }));
-        let _ = host::reveal_view("mybatis-pro");
+        let _ = host::reveal_view(VIEW_ID);
         let root = self.ensure_project_scanned(Some(ctx));
         let consume = self.panel_ready;
         self.post_panel_init_with_consume(&root, consume);
+    }
+
+    fn open_web_tab_view(
+        &mut self,
+        tab_key: &str,
+        initial_tab: Option<&str>,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let was_open = self.open_web_tabs.iter().any(|k| k == tab_key);
+        let mut wt = WebTab::new(VIEW_WEB_TAB, tab_key, "MyBatisCodeHelperPro");
+        wt.placement = TabPlacement::BesideRight;
+        if let Some(sub_tab) = initial_tab.filter(|s| !s.is_empty()) {
+            wt.params = Some(json!({ "tab": sub_tab }).to_string());
+            self.pending_web_tab_actions.insert(
+                tab_key.to_owned(),
+                json!({ "tab": sub_tab, "payload": Value::Null }),
+            );
+        }
+        host::open_web_tab(&wt)?;
+        if !was_open {
+            self.open_web_tabs.push(tab_key.to_owned());
+        }
+        let root = self.ensure_project_scanned(Some(ctx));
+        self.refresh_error_badge(&root);
+        if was_open {
+            let snapshot = self.build_snapshot(&root);
+            let pending = self.pending_web_tab_actions.remove(tab_key);
+            let payload = json!({
+                "op": "init",
+                "locale": effective_locale(),
+                "pending": pending,
+                "snapshot": snapshot,
+            })
+            .to_string();
+            let _ = host::post_tab_message(VIEW_WEB_TAB, tab_key, &payload);
+        }
+        Ok(())
     }
 
     fn handle_rpc(&mut self, method: &str, params: &Value, ctx: &Invocation) -> Result<Value, Error> {
@@ -809,7 +871,7 @@ impl MyBatisPlugin {
                     scan_project(&mut self.cache, &proj);
                 }
                 self.sync_pasted_tables_into_model(&root);
-                self.update_status_bar(&root);
+                self.refresh_error_badge(&root);
                 Ok(self.build_snapshot(&root))
             }
 
@@ -1616,6 +1678,40 @@ impl MyBatisPlugin {
                 Ok(json!({ "opened": true, "sourceId": source_id, "table": table }))
             }
 
+            "openInTab" => {
+                let tab = params["tab"].as_str();
+                self.open_web_tab_view("main", tab, ctx)?;
+                Ok(json!({ "opened": true }))
+            }
+
+            "startAgentTask" => {
+                let prompt = params["prompt"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Invalid("Missing `prompt`".into()))?;
+                let task = NewTask {
+                    provider: String::new(),
+                    prompt: prompt.to_owned(),
+                    fork: None,
+                };
+                match host::start_agent_task(&task) {
+                    Ok(task_id) => Ok(json!({
+                        "started": true,
+                        "taskId": task_id,
+                        "copiedFallback": false,
+                    })),
+                    Err(err) => {
+                        let _ = host::copy_to_clipboard(prompt);
+                        Ok(json!({
+                            "started": false,
+                            "copiedFallback": true,
+                            "error": format!("{err:?}"),
+                        }))
+                    }
+                }
+            }
+
             _ => Err(Error::NotFound(format!("Unknown RPC method `{method}`"))),
         }
     }
@@ -1629,6 +1725,8 @@ impl Plugin for MyBatisPlugin {
         let _ = host::subscribe(EventKind::SettingsChanged);
         let _ = host::subscribe(EventKind::EditorFocused);
         let _ = host::subscribe(EventKind::RunOutput);
+        let _ = host::subscribe(EventKind::BuildSynced);
+        let _ = host::subscribe(EventKind::JavaClassesRedefined);
         self.sync_console_rules();
         if let Ok(projects) = host::projects()
             && let Some(first) = projects.into_iter().next()
@@ -1652,6 +1750,10 @@ impl Plugin for MyBatisPlugin {
                 self.open_panel_tab("mappers", None, ctx);
                 Ok(None)
             }
+            "open-in-tab" => {
+                self.open_web_tab_view("main", None, ctx)?;
+                Ok(None)
+            }
             "open-codegen" | "generate-crud" => {
                 self.open_panel_tab("codegen", None, ctx);
                 Ok(None)
@@ -1672,7 +1774,7 @@ impl Plugin for MyBatisPlugin {
                 if let Some(proj) = self.resolve_project(Some(ctx)) {
                     let root = scan_project(&mut self.cache, &proj);
                     self.sync_pasted_tables_into_model(&root);
-                    self.update_status_bar(&root);
+                    self.refresh_error_badge(&root);
                     host::notify(
                         NotificationLevel::Info,
                         "MyBatisCodeHelperPro",
@@ -2665,6 +2767,35 @@ impl Plugin for MyBatisPlugin {
                         self.capture_run_output_chunk(run_ev);
                     }
                 }
+                Event::Other { kind, data }
+                    if kind == "build-synced" || kind == "java-classes-redefined" =>
+                {
+                    let sync_failed = kind == "build-synced"
+                        && serde_json::from_str::<Value>(data)
+                            .ok()
+                            .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                            == Some(false);
+                    if sync_failed {
+                        continue;
+                    }
+                    if let Some(proj) = self.resolve_project(Some(ctx))
+                        && let Ok(root) = proj.root()
+                    {
+                        if let Some(m) = self.cache.projects.get_mut(&root) {
+                            m.scanned = false;
+                        }
+                        let scanned_root = scan_project(&mut self.cache, &proj);
+                        self.sync_pasted_tables_into_model(&scanned_root);
+                        self.refresh_error_badge(&scanned_root);
+                        self.post_panel_init(&scanned_root);
+                    } else if let Some(root) = self.last_project_root.clone() {
+                        if let Some(m) = self.cache.projects.get_mut(&root) {
+                            m.scanned = false;
+                        }
+                        self.refresh_error_badge(&root);
+                        self.post_panel_init(&root);
+                    }
+                }
                 Event::FileSaved(path) => {
                     if should_index_path(path)
                         && let Some(proj) = self.resolve_project(Some(ctx))
@@ -2742,28 +2873,72 @@ impl Views for MyBatisPlugin {
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
-        if view != "mybatis-pro" {
+        if view == VIEW_ID {
+            if let ViewEvent::Message(raw) = event
+                && let Ok(msg) = serde_json::from_str::<Value>(&raw)
+            {
+                let op = msg["op"].as_str().unwrap_or("");
+                if op == "ready" {
+                    self.panel_ready = true;
+                    let root = self.ensure_project_scanned(Some(ctx));
+                    self.post_panel_init(&root);
+                } else if op == "rpc" {
+                    let id = msg["id"].as_u64().unwrap_or(0);
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let reply = match self.handle_rpc(method, &params, ctx) {
+                        Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
+                        Err(e) => {
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                        }
+                    };
+                    let _ = host::post_view_message(VIEW_ID, &reply.to_string());
+                }
+            }
             return Ok(());
         }
-        if let ViewEvent::Message(raw) = event
-            && let Ok(msg) = serde_json::from_str::<Value>(&raw)
-        {
-            let op = msg["op"].as_str().unwrap_or("");
-            if op == "ready" {
-                self.panel_ready = true;
-                let root = self.ensure_project_scanned(Some(ctx));
-                self.post_panel_init(&root);
-            } else if op == "rpc" {
-                let id = msg["id"].as_u64().unwrap_or(0);
-                let method = msg["method"].as_str().unwrap_or("");
-                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-                let reply = match self.handle_rpc(method, &params, ctx) {
-                    Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
-                    Err(e) => {
-                        json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
-                    }
-                };
-                let _ = host::post_view_message("mybatis-pro", &reply.to_string());
+        if view == VIEW_WEB_TAB {
+            if let Some(closed_key) = event.tab_closed() {
+                self.open_web_tabs.retain(|k| k != &closed_key);
+                self.pending_web_tab_actions.remove(&closed_key);
+                return Ok(());
+            }
+            if let Some(vis) = event.tab_visibility() {
+                if vis.visible && !self.open_web_tabs.iter().any(|k| k == &vis.key) {
+                    self.open_web_tabs.push(vis.key);
+                }
+                return Ok(());
+            }
+            if let Some(tm) = event.tab_message()
+                && let Ok(msg) = serde_json::from_str::<Value>(&tm.text)
+            {
+                if !self.open_web_tabs.iter().any(|k| k == &tm.key) {
+                    self.open_web_tabs.push(tm.key.clone());
+                }
+                let op = msg["op"].as_str().unwrap_or("");
+                if op == "ready" {
+                    let root = self.ensure_project_scanned(Some(ctx));
+                    let snapshot = self.build_snapshot(&root);
+                    let pending = self.pending_web_tab_actions.remove(&tm.key);
+                    let payload = json!({
+                        "op": "init",
+                        "locale": effective_locale(),
+                        "pending": pending,
+                        "snapshot": snapshot,
+                    });
+                    let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &payload.to_string());
+                } else if op == "rpc" {
+                    let id = msg["id"].as_u64().unwrap_or(0);
+                    let method = msg["method"].as_str().unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let reply = match self.handle_rpc(method, &params, ctx) {
+                        Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
+                        Err(e) => {
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                        }
+                    };
+                    let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &reply.to_string());
+                }
             }
         }
         Ok(())
@@ -3152,7 +3327,29 @@ impl SearchProvider for MyBatisPlugin {
 impl McpProvider for MyBatisPlugin {
     fn call(&mut self, tool: &str, arguments: &str, ctx: &Invocation) -> Result<String, Error> {
         let root = self.ensure_project_scanned(Some(ctx));
-        mcp::handle_mcp_call(&mut self.cache, &root, tool, arguments, ctx)
+        let out = mcp::handle_mcp_call(&mut self.cache, &root, tool, arguments, ctx)?;
+        if let Ok(args) = serde_json::from_str::<Value>(arguments)
+            && args["revealUi"].as_bool().unwrap_or(false)
+        {
+            match tool {
+                "validate_mybatis_mapper" => self.open_panel_tab("mappers", None, ctx),
+                "run_mybatis_sql" => self.open_panel_tab(
+                    "dynamicsql",
+                    Some(json!({
+                        "xmlSnippet": args["xmlSnippet"],
+                        "namespace": args["namespace"],
+                        "statementId": args["statementId"],
+                        "params": args["params"],
+                    })),
+                    ctx,
+                ),
+                "convert_mybatis_log" => {
+                    self.open_panel_tab("sqllog", Some(json!({ "rawLog": args["log"] })), ctx)
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -6766,5 +6963,79 @@ public interface UserMapper {
             assert_eq!(tbl_ref.schema, "app");
             assert_eq!(tbl_ref.table, "orders");
         }
+    }
+
+    #[test]
+    fn api_123_webtab_events_agent_task_and_mcp_reveal_ui() {
+        let mock = MockHost::install();
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        // 1. Open editor WebTab and roundtrip ready/rpc via tab-message + tab-closed
+        plugin.run_command("open-in-tab", &inv, None).unwrap();
+        assert!(plugin.open_web_tabs.iter().any(|k| k == "main"));
+
+        plugin
+            .handle(
+                VIEW_WEB_TAB,
+                ViewEvent::from_tab_message("main", r#"{"op":"ready"}"#),
+                &inv,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                VIEW_WEB_TAB,
+                ViewEvent::from_tab_message(
+                    "main",
+                    json!({ "op": "rpc", "id": 11, "method": "getSnapshot", "params": {} })
+                        .to_string(),
+                ),
+                &inv,
+            )
+            .unwrap();
+
+        // 2. BuildSynced & JavaClassesRedefined events refresh index & status cleanly
+        plugin.handle_events(
+            &[
+                Event::Other { kind: "build-synced".into(), data: "{}".into() },
+                Event::Other {
+                    kind: "java-classes-redefined".into(),
+                    data: r#"{"classes":["com.example.entity.SysUser"]}"#.into(),
+                },
+            ],
+            &inv,
+        );
+
+        // 3. startAgentTask RPC works (or gracefully falls back to clipboard in headless mock)
+        let agent_res = plugin
+            .handle_rpc(
+                "startAgentTask",
+                &json!({ "prompt": "Generate CRUD for sys_user" }),
+                &inv,
+            )
+            .unwrap();
+        assert!(
+            agent_res["started"].as_bool().unwrap_or(false)
+                || agent_res["copiedFallback"].as_bool().unwrap_or(false)
+        );
+
+        // 4. MCP tool with revealUi=true triggers panel tab reveal without failing
+        let mcp_out = McpProvider::call(
+            &mut plugin,
+            "validate_mybatis_mapper",
+            &json!({ "severity": "all", "revealUi": true }).to_string(),
+            &inv,
+        )
+        .unwrap();
+        let mcp_json: Value = serde_json::from_str(&mcp_out).unwrap();
+        assert!(mcp_json["issues"].is_array());
+
+        // 5. Closing WebTab removes key from open_web_tabs
+        plugin
+            .handle(VIEW_WEB_TAB, ViewEvent::from_tab_closed("main"), &inv)
+            .unwrap();
+        assert!(plugin.open_web_tabs.is_empty());
     }
 }

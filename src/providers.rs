@@ -3279,7 +3279,14 @@ pub fn resolve_mybatis_code_action(
             PickItem::new("static-no-if", "Static SQL (direct WHERE parameters)"),
             PickItem::new("minimal-stub", "Minimal <select> stub"),
         ];
-        let style = host::pick("Choose XML SQL generation style", &items)?
+        let pick_line = mapper
+            .methods
+            .iter()
+            .find(|m| m.name == method_name)
+            .map(|m| m.line)
+            .unwrap_or(mapper.line);
+        let style = host::pick_at("Choose XML SQL generation style", &doc.path, pick_line, &items)
+            .or_else(|_| host::pick("Choose XML SQL generation style", &items))?
             .ok_or(Error::Cancelled)?;
         let entity = mapper
             .entity_type

@@ -3,10 +3,21 @@
   --mb-bg-elevated: var(--openidea-bg-elevated, #2b2d30);
   --mb-bg-hover: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06));
   --mb-bg-selected: var(--openidea-bg-selected, rgba(201, 58, 43, 0.22));
-  --mb-bg-input: var(--openidea-bg-input, #1a1b1e);
+  --mb-bg-input: var(--openidea-bg-field, var(--openidea-bg-input, #1a1b1e));
+  --mb-bg-button: var(--openidea-bg-button, var(--openidea-bg-hover, rgba(255, 255, 255, 0.06)));
+  --mb-border-button: var(--openidea-border-button, var(--openidea-border, #393b40));
+  --mb-bg-button-primary: var(--openidea-bg-button-primary, var(--openidea-accent, #c93a2b));
+  --mb-fg-button-primary: var(--openidea-fg-button-primary, #ffffff);
+  --mb-h-field: var(--openidea-h-field, 28px);
+  --mb-h-button: var(--openidea-h-button, 28px);
+  --mb-h-control: var(--openidea-h-control, 24px);
+  --mb-list-row-height: var(--openidea-list-row-height, 24px);
+  --mb-radius-control: var(--openidea-radius-control, 4px);
+  --mb-radius-toolbar-button: var(--openidea-radius-toolbar-button, 4px);
   --mb-fg: var(--openidea-fg, #dfe1e5);
   --mb-fg-strong: var(--openidea-fg-strong, #ffffff);
   --mb-fg-muted: var(--openidea-fg-muted, #868a91);
+  --mb-fg-faint: var(--openidea-fg-faint, var(--openidea-fg-muted, #868a91));
   --mb-border: var(--openidea-border, #393b40);
   --mb-accent: var(--openidea-accent, #c93a2b);
   --mb-accent-blue: #548af7;
@@ -23,10 +34,13 @@
   --mb-bg-elevated: var(--openidea-bg-elevated, #ffffff);
   --mb-bg-hover: var(--openidea-bg-hover, rgba(0, 0, 0, 0.04));
   --mb-bg-selected: var(--openidea-bg-selected, rgba(201, 58, 43, 0.14));
-  --mb-bg-input: var(--openidea-bg-input, #ffffff);
+  --mb-bg-input: var(--openidea-bg-field, var(--openidea-bg-input, #ffffff));
+  --mb-bg-button: var(--openidea-bg-button, var(--openidea-bg-elevated, #ffffff));
+  --mb-border-button: var(--openidea-border-button, var(--openidea-border, #dfe1e5));
   --mb-fg: var(--openidea-fg, #26292e);
   --mb-fg-strong: var(--openidea-fg-strong, #000000);
   --mb-fg-muted: var(--openidea-fg-muted, #6c707e);
+  --mb-fg-faint: var(--openidea-fg-faint, #8c919b);
   --mb-border: var(--openidea-border, #dfe1e5);
 }
 
@@ -165,30 +179,37 @@ html, body, #root {
 }
 
 .mb-btn {
-  border: 1px solid var(--mb-border);
-  background: var(--mb-bg-hover);
+  border: 1px solid var(--mb-border-button);
+  background: var(--mb-bg-button);
   color: var(--mb-fg-strong);
+  min-height: var(--mb-h-button);
   padding: 4px 9px;
-  border-radius: 4px;
+  border-radius: var(--mb-radius-control);
   cursor: pointer;
   font-size: 12px;
 }
 
 .mb-btn:hover { border-color: var(--mb-accent-blue); }
 .mb-btn.primary {
-  background: var(--mb-accent);
-  border-color: var(--mb-accent);
-  color: #fff;
+  background: var(--mb-bg-button-primary);
+  border-color: var(--mb-bg-button-primary);
+  color: var(--mb-fg-button-primary);
 }
 
 .mb-input, .mb-select, .mb-textarea {
   background: var(--mb-bg-input);
   color: var(--mb-fg-strong);
   border: 1px solid var(--mb-border);
-  border-radius: 4px;
-  padding: 5px 8px;
+  border-radius: var(--mb-radius-control);
+  min-height: var(--mb-h-field);
+  padding: 4px 8px;
   font-family: var(--mb-font-ui);
   font-size: 12px;
+}
+
+.mb-textarea.drag-active {
+  border-color: var(--mb-accent-blue);
+  box-shadow: 0 0 0 1px var(--mb-accent-blue);
 }
 
 .mb-textarea {

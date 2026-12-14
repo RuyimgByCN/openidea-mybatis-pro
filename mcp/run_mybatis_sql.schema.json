@@ -16,6 +16,10 @@
     "params": {
       "type": "object",
       "description": "JSON parameter object used to evaluate OGNL expressions and bind #{}/$ {} placeholders."
+    },
+    "revealUi": {
+      "type": "boolean",
+      "description": "When true, reveal the MyBatisCodeHelperPro panel on the Dynamic SQL tab after evaluating."
     }
   },
   "additionalProperties": false

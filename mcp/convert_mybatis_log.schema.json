@@ -9,6 +9,10 @@
       "type": "string",
       "enum": ["mysql", "postgresql", "oracle", "sqlserver", "sqlite", "h2"],
       "description": "SQL dialect used for formatting and literal quoting."
+    },
+    "revealUi": {
+      "type": "boolean",
+      "description": "When true, reveal the MyBatisCodeHelperPro panel on the SQL Log tab after converting."
     }
   },
   "required": ["log"],

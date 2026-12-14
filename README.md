@@ -1,6 +1,6 @@
 # MyBatisCodeHelperPro for OpenIDEA (`ruyimg.mybatis-pro`)
 
-Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.5.0`, `engines.openidea = "^1.20"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, SQL log restoration, optional Java 8 runtime SQL capture, MCP tools, and AI Skills.
+Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.7.0`, `engines.openidea = "^1.23"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, SQL log restoration, optional Java 8 runtime SQL capture, MCP tools, and AI Skills.
 
 ## Features
 
@@ -38,6 +38,8 @@ Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.5.0`, `engines.ope
 | `database.schema` | Optional | Discovers connected data sources, schemas, and table/column/foreign-key metadata for completion, inspections, and code generation. |
 | `database.query` | Optional (High risk) | Executes evaluated dynamic MyBatis SQL or restored log SQL against an already connected project data source when explicitly triggered by the user. |
 | `run.output` | Optional | Streams Run/Debug console output live to automatically capture and restore MyBatis Preparing/Parameters SQL logs. |
+| `code.semantics` | Optional | Queries language server type definitions, hover signatures, and external JAR symbols (`jdt://`) to enrich MyBatis entity resolution, hover, and completion docs. |
+| `agents` | Optional | Starts an OpenIDEA agent task prefilled with a rendered MyBatis prompt or schema context when you click **Send to Agent**. |
 | `clipboard`, `clipboard.read` | Required / Optional | Copies generated SQL/DDL/code to clipboard and reads copied SQL logs when requested. |
 | `project.read`, `editor.read`, `editor.write`, `storage`, `events`, `build.read` | Required / Optional | Indexes Java/Kotlin/XML/SQL/Spring files, provides completions/inspections/quick fixes, persists custom templates/pasted DDL, and detects MyBatis libraries from Maven/Gradle. |
 

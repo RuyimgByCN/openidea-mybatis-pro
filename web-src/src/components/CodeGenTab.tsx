@@ -64,6 +64,7 @@ export function CodeGenTab({
   const [customAnn, setCustomAnn] = useState("");
   const [artifacts, setArtifacts] = useState<GeneratedArtifactDto[]>([]);
   const [singleOutput, setSingleOutput] = useState("");
+  const [dragActive, setDragActive] = useState(false);
 
   // Method-name SQL state
   const [methodName, setMethodName] = useState("findByStatusAndUserIdOrderByCreatedAtDesc");
@@ -108,6 +109,49 @@ export function CodeGenTab({
       setSelectedTable(snapshot.tables[0].name);
     }
   }, [snapshot.connectedSources, snapshot.tables, selectedSourceId, selectedTable]);
+
+  useEffect(() => {
+    const api = typeof window !== "undefined" ? window.openidea : undefined;
+    if (!api?.onFileDrop) return;
+    const offDrag = api.onFileDragState?.((s) => setDragActive(Boolean(s?.active)));
+    const offDrop = api.onFileDrop(async (files) => {
+      setDragActive(false);
+      const sqlFiles = files.filter((f) => {
+        if (!(/\.(sql|ddl|txt)$/i.test(f.name) || f.name.indexOf(".") === -1)) return false;
+        if (f.data.byteLength > 2 * 1024 * 1024) return false;
+        const sample = f.data.subarray(0, Math.min(f.data.byteLength, 4096));
+        return !sample.includes(0);
+      });
+      if (sqlFiles.length === 0) {
+        onToast(isZh ? "仅支持拖入 2 MiB 以内的文本/SQL DDL 文件" : "Drop text/.sql DDL files under 2 MiB");
+        return;
+      }
+      const decoder = new TextDecoder("utf-8");
+      const combined = sqlFiles
+        .map((f) => `-- Source: ${f.name}\n${decoder.decode(f.data)}`)
+        .join("\n\n");
+      if (!combined.trim()) return;
+      setMode("crud");
+      setSelectedTable("");
+      setDdlInput(combined);
+      try {
+        const res = await bridge.rpc<{ tables?: DdlTableDto[] }>("parseDdl", { ddl: combined });
+        const count = res.tables?.length ?? 0;
+        onToast(
+          isZh
+            ? `已拖入 ${sqlFiles.length} 个 SQL 文件，解析 ${count} 张表`
+            : `Loaded ${sqlFiles.length} dropped SQL file(s) (${count} table(s))`,
+        );
+        onRefresh();
+      } catch (e) {
+        onToast(e instanceof Error ? e.message : String(e));
+      }
+    });
+    return () => {
+      offDrag?.();
+      offDrop();
+    };
+  }, [isZh, onRefresh, onToast]);
 
   useEffect(() => {
     if (!pendingPayload) return;
@@ -420,7 +464,17 @@ export function CodeGenTab({
               placeholder="@JsonFormat(pattern = &quot;yyyy-MM-dd HH:mm:ss&quot;)"
             />
           </div>
-          <textarea className="mb-textarea" value={ddlInput} onChange={(e) => setDdlInput(e.target.value)} />
+          <textarea
+            className={`mb-textarea ${dragActive ? "drag-active" : ""}`}
+            value={ddlInput}
+            onChange={(e) => setDdlInput(e.target.value)}
+            placeholder={isZh ? "粘贴或拖入 .sql DDL 文件..." : "Paste or drop .sql DDL files here..."}
+          />
+          {dragActive && (
+            <div className="mb-pill">
+              {isZh ? "释放鼠标以导入 .sql DDL 文件" : "Drop .sql file to import DDL"}
+            </div>
+          )}
           <div className="mb-row">
             <button className="mb-btn" onClick={importDdl}>{isZh ? "导入 DDL 到表列表" : "Import DDL"}</button>
             <button className="mb-btn primary" onClick={runCrud}>{isZh ? "生成单表 CRUD" : "Generate CRUD"}</button>

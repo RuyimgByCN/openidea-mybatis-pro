@@ -9,6 +9,10 @@
       "type": "string",
       "enum": ["all", "error", "warning"],
       "description": "Filter diagnostics by minimum severity."
+    },
+    "revealUi": {
+      "type": "boolean",
+      "description": "When true, reveal the MyBatisCodeHelperPro panel on the Mappers & Inspections tab after validating."
     }
   },
   "additionalProperties": false

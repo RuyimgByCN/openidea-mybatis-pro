@@ -85,12 +85,31 @@ export function AiMcpTab({
             {isZh ? "渲染 Prompt" : "Render Prompt"}
           </button>
           {rendered && (
-            <button
-              className="mb-btn"
-              onClick={() => bridge.rpc("copyText", { text: rendered }).then(() => onToast("Copied Prompt"))}
-            >
-              {isZh ? "复制 Prompt" : "Copy"}
-            </button>
+            <>
+              <button
+                className="mb-btn"
+                onClick={() => bridge.rpc("copyText", { text: rendered }).then(() => onToast("Copied Prompt"))}
+              >
+                {isZh ? "复制 Prompt" : "Copy"}
+              </button>
+              <button
+                className="mb-btn primary"
+                onClick={() =>
+                  bridge
+                    .rpc<{ started?: boolean; copiedFallback?: boolean }>("startAgentTask", { prompt: rendered })
+                    .then((res) => {
+                      if (res.started) {
+                        onToast(isZh ? "已创建 Agent 草稿任务" : "Created Agent task");
+                      } else {
+                        onToast(isZh ? "Agent 权限未开启，已复制 Prompt 到剪贴板" : "Agent unavailable; prompt copied to clipboard");
+                      }
+                    })
+                    .catch((e) => onToast(e instanceof Error ? e.message : String(e)))
+                }
+              >
+                {isZh ? "发送到 Agent" : "Send to Agent"}
+              </button>
+            </>
           )}
         </div>
         {rendered && <pre className="mb-code">{rendered}</pre>}

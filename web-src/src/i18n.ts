@@ -6,6 +6,7 @@ export const STRINGS = {
   en: {
     title: "MyBatisCodeHelperPro",
     refresh: "Refresh",
+    openInTab: "Open in Tab",
     tabs: {
       mappers: "Mappers",
       codegen: "CodeGen",
@@ -18,6 +19,7 @@ export const STRINGS = {
   zh: {
     title: "MyBatisCodeHelperPro",
     refresh: "刷新索引",
+    openInTab: "在标签页中打开",
     tabs: {
       mappers: "Mapper 导航",
       codegen: "代码生成",

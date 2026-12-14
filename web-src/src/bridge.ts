@@ -5,11 +5,33 @@ export interface OpenIdeaTheme {
   vars: Record<string, string>;
 }
 
+export interface OpenIdeaDroppedFile {
+  name: string;
+  data: Uint8Array;
+}
+
+export interface OpenIdeaTabInfo {
+  tabId: string;
+  key: string;
+  title: string;
+  params: string | null;
+  visible: boolean;
+}
+
+export interface OpenIdeaTabApi {
+  get: () => Promise<OpenIdeaTabInfo | null>;
+  onChange: (fn: (tab: OpenIdeaTabInfo) => void) => () => void;
+  close: () => Promise<void>;
+}
+
 export interface OpenIdeaApi {
   postMessage: (text: string) => void;
   onMessage: (fn: (text: string) => void) => void;
   theme?: OpenIdeaTheme | null;
   onThemeChange?: (fn: (theme: OpenIdeaTheme) => void) => void;
+  tab?: OpenIdeaTabApi | null;
+  onFileDrop?: (fn: (files: OpenIdeaDroppedFile[]) => void) => () => void;
+  onFileDragState?: (fn: (state: { active: boolean }) => void) => () => void;
 }
 
 declare global {

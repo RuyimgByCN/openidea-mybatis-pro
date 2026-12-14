@@ -40,6 +40,7 @@ const EMPTY_SNAPSHOT: ProjectSnapshot = {
 };
 
 export default function App() {
+  const inTab = Boolean(typeof window !== "undefined" && window.openidea?.tab);
   const [snapshot, setSnapshot] = useState<ProjectSnapshot>(
     bridge.isHosted ? EMPTY_SNAPSHOT : DEMO_SNAPSHOT,
   );
@@ -81,10 +82,28 @@ export default function App() {
         applyInit(msg as unknown as InitPayload);
       }
     });
+    let offTab: (() => void) | undefined;
+    const applyTabParams = (rawParams: string | null | undefined) => {
+      if (!rawParams) return;
+      try {
+        const parsed = JSON.parse(rawParams) as Record<string, unknown>;
+        const nextTab = parseTabId(parsed.tab);
+        if (nextTab) setActiveTab(nextTab);
+      } catch {
+        // ignore invalid tab params
+      }
+    };
+    if (window.openidea?.tab?.get) {
+      void window.openidea.tab.get().then((info) => applyTabParams(info?.params));
+      offTab = window.openidea.tab.onChange?.((info) => applyTabParams(info?.params));
+    }
     if (bridge.isHosted) {
       bridge.requestInit().then(applyInit).catch(() => setLoading(false));
     }
-    return () => off();
+    return () => {
+      off();
+      offTab?.();
+    };
   }, [applyInit]);
 
   const strings = getStrings(locale);
@@ -100,7 +119,21 @@ export default function App() {
             <span key={fw} className="mb-pill">{fw}</span>
           ))}
         </div>
-        <button className="mb-btn" onClick={refresh}>{strings.refresh}</button>
+        <div className="mb-row">
+          {!inTab && (
+            <button
+              className="mb-btn"
+              onClick={() =>
+                bridge.rpc("openInTab", { tab: activeTab }).catch((e) =>
+                  showToast(e instanceof Error ? e.message : String(e)),
+                )
+              }
+            >
+              {strings.openInTab}
+            </button>
+          )}
+          <button className="mb-btn" onClick={refresh}>{strings.refresh}</button>
+        </div>
       </header>
 
       <nav className="mb-tabs">
