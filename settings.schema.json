@@ -52,6 +52,20 @@
       "default": true,
       "group": "Editor Assistance"
     },
+    "gutterNavigationIcons": {
+      "type": "boolean",
+      "title": "Show Mapper <-> XML gutter navigation icons",
+      "description": "Show gutter jump arrows between MyBatis Mapper interfaces/methods and Mapper XML statements.",
+      "default": true,
+      "group": "Editor Assistance"
+    },
+    "gutterEvaluateSqlIcon": {
+      "type": "boolean",
+      "title": "Show Evaluate Dynamic SQL gutter icons",
+      "description": "Show the gutter icon on MyBatis XML statements to evaluate dynamic SQL directly from the editor.",
+      "default": true,
+      "group": "Editor Assistance"
+    },
     "xmlFormatMode": {
       "type": "string",
       "title": "Mapper XML formatting mode",

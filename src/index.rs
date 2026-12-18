@@ -875,10 +875,6 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
         });
         let xml_ns_key = format!("mb-xml#ns:{}", mapper.fqn);
         edges.references.push(Anchor {
-            key: xml_ns_key.clone(),
-            range: mapper.name_range,
-        });
-        edges.markers.push(Anchor {
             key: xml_ns_key,
             range: mapper.name_range,
         });
@@ -891,12 +887,9 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                 key: java_key,
                 range: method.name_range,
             });
-            // Clicking Go-to-Declaration on mapper method or gutter marker jumps to XML statement
+            // Clicking Go-to-Declaration on mapper method jumps to XML statement;
+            // gutter icons are emitted exclusively by provide_line_markers to avoid duplicates.
             edges.references.push(Anchor {
-                key: xml_key.clone(),
-                range: method.name_range,
-            });
-            edges.markers.push(Anchor {
                 key: xml_key,
                 range: method.name_range,
             });
@@ -942,10 +935,6 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
             range: xml.namespace_range,
         });
         edges.references.push(Anchor {
-            key: java_ns_key.clone(),
-            range: xml.namespace_range,
-        });
-        edges.markers.push(Anchor {
             key: java_ns_key,
             range: xml.namespace_range,
         });
@@ -1026,10 +1015,6 @@ pub fn build_document_index_edges(cache: &mut ProjectCache, doc: &IndexDoc) -> E
                 range: stmt.id_range,
             });
             edges.references.push(Anchor {
-                key: java_key.clone(),
-                range: stmt.id_range,
-            });
-            edges.markers.push(Anchor {
                 key: java_key,
                 range: stmt.id_range,
             });
@@ -1267,7 +1252,7 @@ mod tests {
         assert!(edges.aliases.is_empty());
         assert!(edges.definitions.iter().any(|d| d.key == "mb-java#com.example.UserMapper::findById"));
         assert!(edges.references.iter().any(|r| r.key == "mb-xml#com.example.UserMapper::findById"));
-        assert!(edges.markers.iter().any(|m| m.key == "mb-xml#com.example.UserMapper::findById"));
+        assert!(!edges.markers.iter().any(|m| m.key.starts_with("mb-xml#")));
         assert!(!cache.projects.values().next().unwrap().scanned);
 
         let xml_text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<mapper namespace=\"com.example.UserMapper\">\r\n  <sql id=\"Cols\">id</sql>\r\n  <resultMap id=\"BaseMap\" type=\"com.example.User\" extends=\"OtherMap\">\r\n    <id column=\"id\" property=\"id\"/>\r\n  </resultMap>\r\n  <select id=\"findById\" resultMap=\"BaseMap\">SELECT <include refid=\"Cols\"/> FROM user WHERE id = #{id}</select>\r\n</mapper>\r\n";
@@ -1281,7 +1266,7 @@ mod tests {
         assert!(xml_edges.aliases.is_empty());
         assert!(xml_edges.definitions.iter().any(|d| d.key == "mb-xml#com.example.UserMapper::findById"));
         assert!(xml_edges.references.iter().any(|r| r.key == "mb-java#com.example.UserMapper::findById"));
-        assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-java#")));
+        assert!(!xml_edges.markers.iter().any(|m| m.key.starts_with("mb-java#")));
         assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-sql#")));
         assert!(xml_edges.markers.iter().any(|m| m.key.starts_with("mb-rmap#")));
 

@@ -2981,6 +2981,9 @@ impl Providers for MyBatisPlugin {
     }
 
     fn line_markers(&mut self, doc: &ProviderDoc) -> Vec<LineMarker> {
+        if !host::setting_bool("gutterNavigationIcons").unwrap_or(true) {
+            return Vec::new();
+        }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let model = self.cache.get_or_init(&root);
         provide_line_markers(model, doc)
@@ -3217,6 +3220,9 @@ impl LanguageFeatures for MyBatisPlugin {
 
     fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
         if doc.language != "xml" || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
+        if !host::setting_bool("gutterEvaluateSqlIcon").unwrap_or(true) {
             return Vec::new();
         }
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
@@ -7037,5 +7043,68 @@ public interface UserMapper {
             .handle(VIEW_WEB_TAB, ViewEvent::from_tab_closed("main"), &inv)
             .unwrap();
         assert!(plugin.open_web_tabs.is_empty());
+    }
+
+    #[test]
+    fn gutter_icons_deduplicate_mapper_xml_and_respect_settings() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        let java_path = "/project/src/main/java/com/example/UserMapper.java";
+        let java_src = "package com.example;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface UserMapper {\n    String findById(Long id);\n}\n";
+        let xml_path = "/project/src/main/resources/mapper/UserMapper.xml";
+        let xml_src = "<mapper namespace=\"com.example.UserMapper\">\n  <select id=\"findById\" resultType=\"string\">SELECT name FROM user WHERE id = #{id}</select>\n</mapper>\n";
+
+        plugin.cache.update_file_lazy("/project", java_path, "java", java_src);
+        plugin.cache.update_file_lazy("/project", xml_path, "xml", xml_src);
+
+        let java_edges = plugin.index(&IndexDoc {
+            path: java_path.into(),
+            text: java_src.into(),
+            symbols: Vec::new(),
+        });
+        let xml_edges = plugin.index(&IndexDoc {
+            path: xml_path.into(),
+            text: xml_src.into(),
+            symbols: Vec::new(),
+        });
+        assert!(!java_edges.markers.iter().any(|m| m.key.starts_with("mb-xml#")));
+        assert!(!xml_edges.markers.iter().any(|m| m.key.starts_with("mb-java#")));
+
+        let java_pdoc = ProviderDoc {
+            path: java_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: java_src.into(),
+        };
+        let xml_pdoc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let xml_ldoc = LangDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+
+        assert!(!plugin.line_markers(&java_pdoc).is_empty());
+        assert!(!plugin.line_markers(&xml_pdoc).is_empty());
+        assert!(!plugin.gutter_actions(&xml_ldoc).is_empty());
+
+        mock.set_setting("gutterNavigationIcons", "false");
+        assert!(plugin.line_markers(&java_pdoc).is_empty());
+        assert!(plugin.line_markers(&xml_pdoc).is_empty());
+        assert!(!plugin.gutter_actions(&xml_ldoc).is_empty());
+
+        mock.set_setting("gutterNavigationIcons", "true");
+        mock.set_setting("gutterEvaluateSqlIcon", "false");
+        assert!(!plugin.line_markers(&java_pdoc).is_empty());
+        assert!(!plugin.line_markers(&xml_pdoc).is_empty());
+        assert!(plugin.gutter_actions(&xml_ldoc).is_empty());
     }
 }
