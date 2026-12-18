@@ -81,7 +81,7 @@ use openidea_plugin::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const STORAGE_PASTED_TABLES: &str = "mybatis.pastedTables";
 const STORAGE_CUSTOM_TEMPLATES: &str = "mybatis.customTemplates";
@@ -194,6 +194,7 @@ pub struct MyBatisPlugin {
     last_error_count: usize,
     panel_ready: bool,
     open_web_tabs: Vec<String>,
+    transient_view_states: HashMap<(String, String), Value>,
     last_project_root: Option<String>,
     storage_loaded: bool,
 }
@@ -423,6 +424,7 @@ impl MyBatisPlugin {
         }
         let joined = buf.iter().cloned().collect::<Vec<_>>().join("\n");
         let parsed = convert_mybatis_logs(&joined, SqlDialect::MySql);
+        let mut inserted_new = false;
         for item in parsed {
             if item.raw_parameters.is_empty() {
                 continue;
@@ -450,6 +452,11 @@ impl MyBatisPlugin {
                 formatted_sql: item.formatted_sql,
                 total_rows: item.total_rows,
             });
+            inserted_new = true;
+        }
+        if inserted_new {
+            let root = self.last_project_root.clone().unwrap_or_else(|| "/".into());
+            self.update_status_bar(&root);
         }
     }
 
@@ -628,6 +635,9 @@ impl MyBatisPlugin {
         } else {
             None
         };
+        let sql_count = self.live_console_entries.len();
+        let sql_badge = (sql_count > 0).then(|| sql_count.to_string());
+        let sql_tooltip = (sql_count > 0).then(|| format!("{sql_count} captured SQL log(s)"));
         for key in &self.open_web_tabs {
             if self.last_error_count > 0 {
                 let _ = host::set_web_tab_badge(
@@ -636,6 +646,14 @@ impl MyBatisPlugin {
                     TabBadge::Danger,
                     badge.as_deref(),
                     tab_tooltip.as_deref(),
+                );
+            } else if sql_count > 0 {
+                let _ = host::set_web_tab_badge(
+                    VIEW_WEB_TAB,
+                    key,
+                    TabBadge::Accent,
+                    sql_badge.as_deref(),
+                    sql_tooltip.as_deref(),
                 );
             } else {
                 let _ = host::set_web_tab_badge(VIEW_WEB_TAB, key, TabBadge::None, None, None);
@@ -1635,6 +1653,8 @@ impl MyBatisPlugin {
             "clearLiveConsoleLogs" => {
                 self.live_console_runs.clear();
                 self.live_console_entries.clear();
+                let root = self.last_project_root.clone().unwrap_or_else(|| "/".into());
+                self.update_status_bar(&root);
                 Ok(json!({ "cleared": true }))
             }
 
@@ -1752,6 +1772,7 @@ impl Plugin for MyBatisPlugin {
         let _ = host::subscribe(EventKind::RunOutput);
         let _ = host::subscribe(EventKind::BuildSynced);
         let _ = host::subscribe(EventKind::JavaClassesRedefined);
+        let _ = host::subscribe(EventKind::ProjectClosed);
         self.sync_console_rules();
         if let Ok(projects) = host::projects()
             && let Some(first) = projects.into_iter().next()
@@ -2876,6 +2897,10 @@ impl Plugin for MyBatisPlugin {
                     }
                     self.update_status_bar(&root);
                 }
+                Event::ProjectClosed(closed_root) => {
+                    self.transient_view_states
+                        .retain(|(root, _), _| root != closed_root);
+                }
                 Event::EditorFocused(Some(path)) => {
                     if let Some(p) = host::project_of(path)
                         && let Ok(root) = p.root()
@@ -2910,6 +2935,27 @@ impl Views for MyBatisPlugin {
                     self.panel_ready = true;
                     let root = self.ensure_project_scanned(Some(ctx));
                     self.post_panel_init(&root);
+                    if let Some(state) = self
+                        .transient_view_states
+                        .get(&(root, VIEW_ID.to_owned()))
+                    {
+                        let _ = host::post_view_message(
+                            VIEW_ID,
+                            &json!({ "op": "restore", "state": state }).to_string(),
+                        );
+                    }
+                } else if op == "state" {
+                    if let Some(state) = msg.get("state").filter(|v| v.is_object())
+                        && state.to_string().len() <= 16_384
+                    {
+                        let root = self
+                            .resolve_project(Some(ctx))
+                            .and_then(|p| p.root().ok())
+                            .or_else(|| self.last_project_root.clone())
+                            .unwrap_or_else(|| "/".into());
+                        self.transient_view_states
+                            .insert((root, VIEW_ID.to_owned()), state.clone());
+                    }
                 } else if op == "rpc" {
                     let id = msg["id"].as_u64().unwrap_or(0);
                     let method = msg["method"].as_str().unwrap_or("");
@@ -2955,6 +3001,26 @@ impl Views for MyBatisPlugin {
                         "snapshot": snapshot,
                     });
                     let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &payload.to_string());
+                    let view_key = format!("{VIEW_WEB_TAB}:{}", tm.key);
+                    if let Some(state) = self.transient_view_states.get(&(root, view_key)) {
+                        let _ = host::post_tab_message(
+                            VIEW_WEB_TAB,
+                            &tm.key,
+                            &json!({ "op": "restore", "state": state }).to_string(),
+                        );
+                    }
+                } else if op == "state" {
+                    if let Some(state) = msg.get("state").filter(|v| v.is_object())
+                        && state.to_string().len() <= 16_384
+                    {
+                        let root = self
+                            .resolve_project(Some(ctx))
+                            .and_then(|p| p.root().ok())
+                            .or_else(|| self.last_project_root.clone())
+                            .unwrap_or_else(|| "/".into());
+                        self.transient_view_states
+                            .insert((root, format!("{VIEW_WEB_TAB}:{}", tm.key)), state.clone());
+                    }
                 } else if op == "rpc" {
                     let id = msg["id"].as_u64().unwrap_or(0);
                     let method = msg["method"].as_str().unwrap_or("");
@@ -7173,5 +7239,60 @@ public interface UserMapper {
         plugin.last_error_count = 0;
         plugin.update_status_bar("/project");
         assert!(!mock.web_tab_badge_texts().contains_key(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())));
+
+        // Captured SQL log entries display Accent pill when inspection error count is 0.
+        let sql_chunk = RunOutputEvent {
+            run_id: "r1".into(),
+            config_id: Some("boot-app".into()),
+            stream: "stdout".into(),
+            text: "==>  Preparing: SELECT id FROM user WHERE id = ?\n==> Parameters: 42(Long)\n<==      Total: 1\n".into(),
+        };
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "run-output".into(),
+                data: serde_json::to_string(&sql_chunk).unwrap(),
+            }],
+            &inv,
+        );
+        assert_eq!(
+            mock.web_tab_badge_texts().get(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())).map(String::as_str),
+            Some("1")
+        );
+
+        // Inspection errors take priority over SQL log count.
+        plugin.last_error_count = 2;
+        plugin.update_status_bar("/project");
+        assert_eq!(
+            mock.web_tab_badge_texts().get(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())).map(String::as_str),
+            Some("2")
+        );
+
+        // Transient view state cached across Detach/Re-dock and cleared on ProjectClosed.
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(r#"{"op":"state","state":{"version":1,"activeTab":"sqllog"}}"#.into()),
+                &inv,
+            )
+            .unwrap();
+        plugin
+            .handle(
+                VIEW_WEB_TAB,
+                ViewEvent::from_tab_message("main", r#"{"op":"state","state":{"version":1,"activeTab":"dynamicsql"}}"#),
+                &inv,
+            )
+            .unwrap();
+        plugin
+            .handle(VIEW_ID, ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .unwrap();
+        assert!(mock.view_messages().iter().any(|(v, m)| v == VIEW_ID && m.contains(r#""op":"restore""#) && m.contains("sqllog")));
+
+        plugin
+            .handle(VIEW_WEB_TAB, ViewEvent::from_tab_message("main", r#"{"op":"ready"}"#), &inv)
+            .unwrap();
+        assert!(mock.tab_messages().iter().any(|(v, k, m)| v == VIEW_WEB_TAB && k == "main" && m.contains(r#""op":"restore""#) && m.contains("dynamicsql")));
+
+        plugin.handle_events(&[Event::ProjectClosed("/project".into())], &inv);
+        assert!(plugin.transient_view_states.is_empty());
     }
 }

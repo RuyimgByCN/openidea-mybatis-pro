@@ -80,6 +80,14 @@ export default function App() {
     const off = bridge.onPush((msg) => {
       if (msg.op === "init") {
         applyInit(msg as unknown as InitPayload);
+      } else if (msg.op === "restore") {
+        const st = msg.state as Record<string, unknown> | undefined;
+        if (st?.version === 1) {
+          const restoredTab = parseTabId(st.activeTab);
+          if (restoredTab) {
+            setActiveTab(restoredTab);
+          }
+        }
       }
     });
     let offTab: (() => void) | undefined;
@@ -141,7 +149,10 @@ export default function App() {
           <button
             key={tab}
             className={`mb-tab ${activeTab === tab ? "active" : ""}`}
-            onClick={() => setActiveTab(tab)}
+            onClick={() => {
+              setActiveTab(tab);
+              bridge.rememberState({ version: 1, activeTab: tab });
+            }}
           >
             {strings.tabs[tab]}
           </button>

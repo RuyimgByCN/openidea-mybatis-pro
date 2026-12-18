@@ -97,6 +97,15 @@ export class BridgeClient {
     return () => this.pushListeners.delete(fn);
   }
 
+  rememberState(state: Record<string, unknown>): void {
+    if (!this.hasHost) return;
+    try {
+      this.postFn(JSON.stringify({ op: "state", state }));
+    } catch {
+      // Best-effort only.
+    }
+  }
+
   rpc<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 15000): Promise<T> {
     if (!this.hasHost) {
       return Promise.reject(new Error(`Host unavailable in standalone preview (${method})`));
