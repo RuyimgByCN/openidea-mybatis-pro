@@ -9,7 +9,7 @@ change-notes = "0.7.1 — Deduplicate Mapper <-> XML gutter jump arrows between 
 categories = ["frameworks", "tools"]
 icon = "icons/mybatis.svg"
 icon-dark = "icons/mybatis_dark.svg"
-engines.openidea = "^1.23"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:mybatis-pro",

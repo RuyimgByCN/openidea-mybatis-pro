@@ -73,7 +73,7 @@ use openidea_plugin::providers::{
     ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
-use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
+use openidea_plugin::views::{TabBadge, TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
 use openidea_plugin::{
     ContentDiff, ContentTab, Context, DatabaseTableRef, Error, Event, EventKind, Invocation,
     Location, McpProvider, NewTask, NotificationLevel, PickItem, Plugin, Position, Project, Range,
@@ -482,6 +482,12 @@ impl MyBatisPlugin {
         None
     }
 
+    fn refresh_open_line_markers(&mut self, ctx: Option<&Invocation<'_>>) {
+        if let Some(proj) = self.resolve_project(ctx) {
+            let _ = proj.refresh_line_markers(None);
+        }
+    }
+
     fn ensure_project_scanned(&mut self, ctx: Option<&Invocation<'_>>) -> String {
         self.ensure_storage();
         if let Some(project) = self.resolve_project(ctx) {
@@ -489,6 +495,7 @@ impl MyBatisPlugin {
             let already_scanned = self.cache.projects.get(&root).is_some_and(|m| m.scanned);
             if !already_scanned {
                 scan_project(&mut self.cache, &project);
+                let _ = project.refresh_line_markers(None);
             }
             self.sync_pasted_tables_into_model(&root);
             return root;
@@ -616,6 +623,24 @@ impl MyBatisPlugin {
         let x_count = model.xml_count();
         let badge = (self.last_error_count > 0).then(|| self.last_error_count.to_string());
         let _ = host::set_view_badge(VIEW_ID, badge.as_deref());
+        let tab_tooltip = if self.last_error_count > 0 {
+            Some(format!("{} MyBatis inspection error(s)", self.last_error_count))
+        } else {
+            None
+        };
+        for key in &self.open_web_tabs {
+            if self.last_error_count > 0 {
+                let _ = host::set_web_tab_badge(
+                    VIEW_WEB_TAB,
+                    key,
+                    TabBadge::Danger,
+                    badge.as_deref(),
+                    tab_tooltip.as_deref(),
+                );
+            } else {
+                let _ = host::set_web_tab_badge(VIEW_WEB_TAB, key, TabBadge::None, None, None);
+            }
+        }
         host::set_status_item(
             STATUS_BAR_ID,
             &StatusItem {
@@ -1775,6 +1800,7 @@ impl Plugin for MyBatisPlugin {
                     let root = scan_project(&mut self.cache, &proj);
                     self.sync_pasted_tables_into_model(&root);
                     self.refresh_error_badge(&root);
+                    let _ = proj.refresh_line_markers(None);
                     host::notify(
                         NotificationLevel::Info,
                         "MyBatisCodeHelperPro",
@@ -2758,6 +2784,7 @@ impl Plugin for MyBatisPlugin {
             match ev {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.sync_console_rules();
+                    self.refresh_open_line_markers(Some(ctx));
                     if let Some(root) = self.last_project_root.clone() {
                         self.post_panel_init(&root);
                     }
@@ -2787,6 +2814,7 @@ impl Plugin for MyBatisPlugin {
                         let scanned_root = scan_project(&mut self.cache, &proj);
                         self.sync_pasted_tables_into_model(&scanned_root);
                         self.refresh_error_badge(&scanned_root);
+                        let _ = proj.refresh_line_markers(None);
                         self.post_panel_init(&scanned_root);
                     } else if let Some(root) = self.last_project_root.clone() {
                         if let Some(m) = self.cache.projects.get_mut(&root) {
@@ -7106,5 +7134,44 @@ public interface UserMapper {
         assert!(!plugin.line_markers(&java_pdoc).is_empty());
         assert!(!plugin.line_markers(&xml_pdoc).is_empty());
         assert!(plugin.gutter_actions(&xml_ldoc).is_empty());
+    }
+
+    #[test]
+    fn api_124_refreshes_line_markers_and_syncs_web_tab_error_badge() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // Trigger refresh-index, build-synced, and settings-changed -> line markers refresh.
+        plugin.run_command("refresh-index", &inv, None).unwrap();
+        plugin.handle_events(
+            &[
+                Event::Other { kind: "build-synced".into(), data: r#"{"ok":true}"#.into() },
+                Event::Other { kind: "settings-changed".into(), data: "{}".into() },
+            ],
+            &inv,
+        );
+        assert_eq!(mock.line_marker_refreshes().len(), 3);
+        assert!(mock.line_marker_refreshes().iter().all(|(r, p)| r == "/project" && p.is_none()));
+
+        // WebTab badge syncs error count pill and clears when error count drops to 0.
+        plugin.open_web_tab_view("main", None, &inv).unwrap();
+        plugin.last_error_count = 3;
+        plugin.update_status_bar("/project");
+        assert_eq!(
+            mock.web_tab_badge_texts().get(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())).map(String::as_str),
+            Some("3")
+        );
+
+        plugin.last_error_count = 0;
+        plugin.update_status_bar("/project");
+        assert!(!mock.web_tab_badge_texts().contains_key(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())));
     }
 }
