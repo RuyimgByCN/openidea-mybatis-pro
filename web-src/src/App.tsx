@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { applyHostTheme, bridge } from "./bridge";
 import { AiMcpTab } from "./components/AiMcpTab";
 import { CodeGenTab } from "./components/CodeGenTab";
@@ -49,6 +49,8 @@ export default function App() {
   const [pendingPayload, setPendingPayload] = useState<Record<string, unknown> | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [loading, setLoading] = useState(bridge.isHosted);
+  const userSelectedRef = useRef(false);
+  const lastTabParamsRef = useRef<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -59,7 +61,10 @@ export default function App() {
     if (init.locale) setLocale(init.locale);
     if (init.snapshot) setSnapshot(init.snapshot);
     const pendingTab = parseTabId(init.pending?.tab);
-    if (pendingTab) setActiveTab(pendingTab);
+    if (pendingTab) {
+      userSelectedRef.current = true;
+      setActiveTab(pendingTab);
+    }
     if (init.pending?.payload) setPendingPayload(init.pending.payload);
     setLoading(false);
   }, []);
@@ -85,14 +90,18 @@ export default function App() {
         if (st?.version === 1) {
           const restoredTab = parseTabId(st.activeTab);
           if (restoredTab) {
+            userSelectedRef.current = true;
             setActiveTab(restoredTab);
           }
         }
       }
     });
     let offTab: (() => void) | undefined;
-    const applyTabParams = (rawParams: string | null | undefined) => {
+    const applyTabParams = (rawParams: string | null | undefined, isInitial = false) => {
       if (!rawParams) return;
+      if (isInitial && userSelectedRef.current) return;
+      if (!isInitial && rawParams === lastTabParamsRef.current) return;
+      lastTabParamsRef.current = rawParams;
       try {
         const parsed = JSON.parse(rawParams) as Record<string, unknown>;
         const nextTab = parseTabId(parsed.tab);
@@ -102,11 +111,11 @@ export default function App() {
       }
     };
     if (window.openidea?.tab?.get) {
-      void window.openidea.tab.get().then((info) => applyTabParams(info?.params));
-      offTab = window.openidea.tab.onChange?.((info) => applyTabParams(info?.params));
+      void window.openidea.tab.get().then((info) => applyTabParams(info?.params, true));
+      offTab = window.openidea.tab.onChange?.((info) => applyTabParams(info?.params, false));
     }
     if (bridge.isHosted) {
-      bridge.requestInit().then(applyInit).catch(() => setLoading(false));
+      bridge.requestInit().catch(() => setLoading(false));
     }
     return () => {
       off();
@@ -150,6 +159,7 @@ export default function App() {
             key={tab}
             className={`mb-tab ${activeTab === tab ? "active" : ""}`}
             onClick={() => {
+              userSelectedRef.current = true;
               setActiveTab(tab);
               bridge.rememberState({ version: 1, activeTab: tab });
             }}

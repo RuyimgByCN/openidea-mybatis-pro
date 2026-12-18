@@ -628,7 +628,14 @@ impl MyBatisPlugin {
         let model = self.cache.get_or_init(root);
         let m_count = model.mapper_count();
         let x_count = model.xml_count();
-        let badge = (self.last_error_count > 0).then(|| self.last_error_count.to_string());
+        let clamp_count = |n: usize| {
+            if n > 99 {
+                "99+".to_owned()
+            } else {
+                n.to_string()
+            }
+        };
+        let badge = (self.last_error_count > 0).then(|| clamp_count(self.last_error_count));
         let _ = host::set_view_badge(VIEW_ID, badge.as_deref());
         let tab_tooltip = if self.last_error_count > 0 {
             Some(format!("{} MyBatis inspection error(s)", self.last_error_count))
@@ -636,7 +643,7 @@ impl MyBatisPlugin {
             None
         };
         let sql_count = self.live_console_entries.len();
-        let sql_badge = (sql_count > 0).then(|| sql_count.to_string());
+        let sql_badge = (sql_count > 0).then(|| clamp_count(sql_count));
         let sql_tooltip = (sql_count > 0).then(|| format!("{sql_count} captured SQL log(s)"));
         for key in &self.open_web_tabs {
             if self.last_error_count > 0 {
@@ -912,6 +919,7 @@ impl MyBatisPlugin {
             "refreshIndex" => {
                 if let Some(proj) = self.resolve_project(Some(ctx)) {
                     scan_project(&mut self.cache, &proj);
+                    let _ = proj.refresh_line_markers(None);
                 }
                 self.sync_pasted_tables_into_model(&root);
                 self.refresh_error_badge(&root);
@@ -2933,11 +2941,13 @@ impl Views for MyBatisPlugin {
                 let op = msg["op"].as_str().unwrap_or("");
                 if op == "ready" {
                     self.panel_ready = true;
+                    let had_pending = self.pending_panel_action.is_some();
                     let root = self.ensure_project_scanned(Some(ctx));
                     self.post_panel_init(&root);
-                    if let Some(state) = self
-                        .transient_view_states
-                        .get(&(root, VIEW_ID.to_owned()))
+                    if !had_pending
+                        && let Some(state) = self
+                            .transient_view_states
+                            .get(&(root, VIEW_ID.to_owned()))
                     {
                         let _ = host::post_view_message(
                             VIEW_ID,
@@ -2975,11 +2985,16 @@ impl Views for MyBatisPlugin {
             if let Some(closed_key) = event.tab_closed() {
                 self.open_web_tabs.retain(|k| k != &closed_key);
                 self.pending_web_tab_actions.remove(&closed_key);
+                let view_key = format!("{VIEW_WEB_TAB}:{closed_key}");
+                self.transient_view_states.retain(|(_, vk), _| vk != &view_key);
                 return Ok(());
             }
             if let Some(vis) = event.tab_visibility() {
                 if vis.visible && !self.open_web_tabs.iter().any(|k| k == &vis.key) {
                     self.open_web_tabs.push(vis.key);
+                }
+                if vis.visible && let Some(root) = self.last_project_root.clone() {
+                    self.update_status_bar(&root);
                 }
                 return Ok(());
             }
@@ -2994,6 +3009,7 @@ impl Views for MyBatisPlugin {
                     let root = self.ensure_project_scanned(Some(ctx));
                     let snapshot = self.build_snapshot(&root);
                     let pending = self.pending_web_tab_actions.remove(&tm.key);
+                    let has_pending = pending.is_some();
                     let payload = json!({
                         "op": "init",
                         "locale": effective_locale(),
@@ -3001,8 +3017,11 @@ impl Views for MyBatisPlugin {
                         "snapshot": snapshot,
                     });
                     let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &payload.to_string());
+                    self.update_status_bar(&root);
                     let view_key = format!("{VIEW_WEB_TAB}:{}", tm.key);
-                    if let Some(state) = self.transient_view_states.get(&(root, view_key)) {
+                    if !has_pending
+                        && let Some(state) = self.transient_view_states.get(&(root, view_key))
+                    {
                         let _ = host::post_tab_message(
                             VIEW_WEB_TAB,
                             &tm.key,
@@ -7291,6 +7310,29 @@ public interface UserMapper {
             .handle(VIEW_WEB_TAB, ViewEvent::from_tab_message("main", r#"{"op":"ready"}"#), &inv)
             .unwrap();
         assert!(mock.tab_messages().iter().any(|(v, k, m)| v == VIEW_WEB_TAB && k == "main" && m.contains(r#""op":"restore""#) && m.contains("dynamicsql")));
+
+        // `pending` navigation suppresses `restore` so explicit tab commands aren't overwritten.
+        plugin.pending_panel_action = Some(json!({ "tab": "codegen" }));
+        let restore_before = mock.view_messages().iter().filter(|(v, m)| v == VIEW_ID && m.contains(r#""op":"restore""#)).count();
+        plugin.handle(VIEW_ID, ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv).unwrap();
+        let restore_after = mock.view_messages().iter().filter(|(v, m)| v == VIEW_ID && m.contains(r#""op":"restore""#)).count();
+        assert_eq!(restore_before, restore_after);
+
+        // Large error counts clamp cleanly to "99+" instead of exceeding 4 chars.
+        plugin.last_error_count = 12_345;
+        plugin.update_status_bar("/project");
+        assert_eq!(
+            mock.web_tab_badge_texts().get(&(VIEW_WEB_TAB.to_owned(), "main".to_owned())).map(String::as_str),
+            Some("99+")
+        );
+
+        // Closing WebTab clears its transient state, and refreshIndex RPC refreshes line markers.
+        let lm_before = mock.line_marker_refreshes().len();
+        plugin.handle(VIEW_ID, ViewEvent::Message(r#"{"op":"rpc","id":99,"method":"refreshIndex","params":{}}"#.into()), &inv).unwrap();
+        assert!(mock.line_marker_refreshes().len() > lm_before);
+
+        plugin.handle(VIEW_WEB_TAB, ViewEvent::from_tab_closed("main"), &inv).unwrap();
+        assert!(!plugin.transient_view_states.contains_key(&("/project".into(), format!("{VIEW_WEB_TAB}:main"))));
 
         plugin.handle_events(&[Event::ProjectClosed("/project".into())], &inv);
         assert!(plugin.transient_view_states.is_empty());
