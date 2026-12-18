@@ -1743,26 +1743,68 @@ impl MyBatisPlugin {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::Invalid("Missing `prompt`".into()))?;
-                let task = NewTask {
-                    provider: String::new(),
-                    prompt: prompt.to_owned(),
-                    fork: None,
-                };
-                match host::start_agent_task(&task) {
-                    Ok(task_id) => Ok(json!({
-                        "started": true,
-                        "taskId": task_id,
-                        "copiedFallback": false,
-                    })),
-                    Err(err) => {
-                        let _ = host::copy_to_clipboard(prompt);
-                        Ok(json!({
-                            "started": false,
-                            "copiedFallback": true,
-                            "error": format!("{err:?}"),
-                        }))
+                let mut candidates: Vec<String> = Vec::new();
+                if let Some(explicit) = params["provider"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidates.push(explicit.to_owned());
+                }
+                if let Some(configured) = host::setting_string("agentProvider")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    && !candidates.iter().any(|c| c == &configured)
+                {
+                    candidates.push(configured);
+                }
+                for fallback in ["claude", "codex", "gemini", "opencode"] {
+                    if !candidates.iter().any(|c| c == fallback) {
+                        candidates.push(fallback.to_owned());
                     }
                 }
+
+                let mut last_err: Option<String> = None;
+                for candidate in candidates {
+                    let task = NewTask {
+                        provider: candidate.clone(),
+                        prompt: prompt.to_owned(),
+                        fork: None,
+                    };
+                    match host::start_agent_task(&task) {
+                        Ok(task_id) => {
+                            return Ok(json!({
+                                "started": true,
+                                "taskId": task_id,
+                                "provider": candidate,
+                                "copiedFallback": false,
+                            }));
+                        }
+                        Err(Error::Denied(msg)) => {
+                            let _ = host::copy_to_clipboard(prompt);
+                            let _ = host::open_permissions();
+                            return Ok(json!({
+                                "started": false,
+                                "copiedFallback": true,
+                                "permissionDenied": true,
+                                "error": format!("Denied({msg})"),
+                            }));
+                        }
+                        Err(Error::Invalid(reason)) => {
+                            last_err = Some(reason);
+                        }
+                        Err(other) => {
+                            last_err = Some(format!("{other:?}"));
+                            break;
+                        }
+                    }
+                }
+                let _ = host::copy_to_clipboard(prompt);
+                Ok(json!({
+                    "started": false,
+                    "copiedFallback": true,
+                    "error": last_err.unwrap_or_else(|| "unavailable".into()),
+                }))
             }
 
             _ => Err(Error::NotFound(format!("Unknown RPC method `{method}`"))),
@@ -7336,5 +7378,68 @@ public interface UserMapper {
 
         plugin.handle_events(&[Event::ProjectClosed("/project".into())], &inv);
         assert!(plugin.transient_view_states.is_empty());
+    }
+
+    #[test]
+    fn start_agent_task_uses_configured_or_default_provider_and_handles_denied() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "clipboard", "agents"]);
+        mock.set_project_root(Some("/project"));
+        let inv = mock.invocation();
+        let mut plugin = MyBatisPlugin::default();
+
+        // 1. Default provider is "claude"
+        let res_default = plugin
+            .handle_rpc(
+                "startAgentTask",
+                &json!({ "prompt": "Refactor UserMapper" }),
+                &inv,
+            )
+            .unwrap();
+        assert_eq!(res_default["started"], true);
+        assert_eq!(res_default["provider"], "claude");
+        assert_eq!(mock.agent_tasks().last().map(|t| t.provider.as_str()), Some("claude"));
+
+        // 2. Setting `agentProvider` overrides default
+        mock.set_setting("agentProvider", "\"codex\"");
+        let res_setting = plugin
+            .handle_rpc(
+                "startAgentTask",
+                &json!({ "prompt": "Optimize order SQL" }),
+                &inv,
+            )
+            .unwrap();
+        assert_eq!(res_setting["started"], true);
+        assert_eq!(res_setting["provider"], "codex");
+        assert_eq!(mock.agent_tasks().last().map(|t| t.provider.as_str()), Some("codex"));
+
+        // 3. Explicit `params.provider` takes priority over setting
+        let res_explicit = plugin
+            .handle_rpc(
+                "startAgentTask",
+                &json!({ "prompt": "Add index hint", "provider": "gemini" }),
+                &inv,
+            )
+            .unwrap();
+        assert_eq!(res_explicit["started"], true);
+        assert_eq!(res_explicit["provider"], "gemini");
+        assert_eq!(mock.agent_tasks().last().map(|t| t.provider.as_str()), Some("gemini"));
+
+        // 4. Denied capability copies prompt and flags `permissionDenied`
+        let mock_denied = MockHost::install().with_capabilities(&["project.read", "clipboard"]);
+        mock_denied.set_project_root(Some("/project"));
+        let inv_denied = mock_denied.invocation();
+        let mut plugin_denied = MyBatisPlugin::default();
+        let res_denied = plugin_denied
+            .handle_rpc(
+                "startAgentTask",
+                &json!({ "prompt": "Inspect N+1 query" }),
+                &inv_denied,
+            )
+            .unwrap();
+        assert_eq!(res_denied["started"], false);
+        assert_eq!(res_denied["copiedFallback"], true);
+        assert_eq!(res_denied["permissionDenied"], true);
+        assert!(mock_denied.agent_tasks().is_empty());
+        assert_eq!(mock_denied.clipboard().as_deref(), Some("Inspect N+1 query"));
     }
 }

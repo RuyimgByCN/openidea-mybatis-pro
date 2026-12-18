@@ -8,6 +8,43 @@
       "default": "auto",
       "group": "General"
     },
+    "agentProvider": {
+      "type": "string",
+      "title": "Agent provider",
+      "description": "Default OpenIDEA agent provider used by Send to Agent (requires granting the optional 'agents' permission in Plugins -> MyBatisCodeHelperPro -> Permissions).",
+      "enum": [
+        "claude",
+        "codex",
+        "gemini",
+        "copilot",
+        "cursor",
+        "opencode",
+        "antigravity-acp",
+        "qwen",
+        "kimi",
+        "codebuddy",
+        "qoder",
+        "qodercn",
+        "deepseek-harness"
+      ],
+      "enumOptions": [
+        { "value": "claude", "label": "Claude Code" },
+        { "value": "codex", "label": "Codex" },
+        { "value": "gemini", "label": "Gemini CLI" },
+        { "value": "copilot", "label": "GitHub Copilot" },
+        { "value": "cursor", "label": "Cursor" },
+        { "value": "opencode", "label": "OpenCode" },
+        { "value": "antigravity-acp", "label": "Google Antigravity" },
+        { "value": "qwen", "label": "Qwen Code" },
+        { "value": "kimi", "label": "Kimi CLI" },
+        { "value": "codebuddy", "label": "CodeBuddy Code" },
+        { "value": "qoder", "label": "Qoder" },
+        { "value": "qodercn", "label": "Qoder CN" },
+        { "value": "deepseek-harness", "label": "DeepSeek Harness" }
+      ],
+      "default": "claude",
+      "group": "General"
+    },
     "defaultFramework": {
       "type": "string",
       "title": "Default MyBatis framework",
