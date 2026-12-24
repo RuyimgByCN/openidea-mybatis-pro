@@ -45,10 +45,11 @@ use crate::providers::{
     provide_code_actions, provide_code_lenses, provide_completion_list, provide_definition,
     provide_document_highlights, provide_document_links, provide_document_symbols,
     provide_file_actions, provide_folding, provide_gutter_actions, provide_hover,
-    provide_inlay_hints, provide_injections, provide_line_markers, provide_prepare_rename,
-    provide_rename, provide_resolvable_completion_list, provide_selection_ranges,
-    provide_signature_help, provide_type_definition, resolve_completion_item,
-    resolve_mybatis_code_action, search_statements,
+    provide_hover_append, provide_inlay_hints, provide_injections, provide_inline_completions,
+    provide_line_markers, provide_prepare_rename, provide_rename,
+    provide_resolvable_completion_list, provide_selection_ranges, provide_signature_help,
+    provide_type_definition, resolve_completion_item, resolve_mybatis_code_action,
+    search_statements,
 };
 use crate::runtime::{
     build_explain_sql, clear_agent_sql_logs, execute_database_sql, inspect_database_table,
@@ -61,6 +62,7 @@ use crate::text_util::{ident_word_at, path_within_root, position_contains, snake
 use openidea_plugin::diagnostics::{DiagnosticsProvider, Document as DiagnosticsDoc};
 use openidea_plugin::file_actions::{FileAction, FileActions};
 use openidea_plugin::hover::{Document as HoverDoc, Hover, HoverProvider};
+use openidea_plugin::hover_append::{HoverAppendProvider, HoverDocumentation};
 use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer, Edges};
 use openidea_plugin::inlay_hints::{InlayHint, InlayHints};
 use openidea_plugin::language_features::{
@@ -69,25 +71,26 @@ use openidea_plugin::language_features::{
 };
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionList, CompletionResolveProvider,
-    Document as ProviderDoc, LineMarker, PrepareRename, Providers, RenameProvider,
-    ResolvableCompletionItem, ResolvableCompletionList,
+    Document as ProviderDoc, InlineSuggestion, LineMarker, PrepareRename, Providers,
+    RenameProvider, ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{TabBadge, TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
 use openidea_plugin::{
     ContentDiff, ContentTab, Context, DatabaseTableRef, Error, Event, EventKind, Invocation,
-    Location, McpProvider, NewTask, NotificationLevel, PickItem, Plugin, Position, Project, Range,
-    RunOutputEvent, StatusItem, TextEdit, host, register_plugin,
+    Location, LogLevel, McpProvider, NewTask, NotificationLevel, PickItem, Plugin, Position,
+    Project, Range, RunOutputEvent, StatusItem, TextEdit, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 const STORAGE_PASTED_TABLES: &str = "mybatis.pastedTables";
 const STORAGE_CUSTOM_TEMPLATES: &str = "mybatis.customTemplates";
 const STORAGE_AI_PROMPTS: &str = "mybatis.aiPrompts";
 const STORAGE_CONSOLE_HIGHLIGHT: &str = "mybatis.consoleHighlightOverride";
 const STATUS_BAR_ID: &str = "mybatis-status";
+const JAVA_PROJECT_KEY: &str = "javaProject";
 const VIEW_ID: &str = "mybatis-pro";
 const VIEW_WEB_TAB: &str = "mybatis-tab";
 
@@ -196,6 +199,8 @@ pub struct MyBatisPlugin {
     open_web_tabs: Vec<String>,
     transient_view_states: HashMap<(String, String), Value>,
     last_project_root: Option<String>,
+    java_project_root: Option<String>,
+    cancelled_tasks: BTreeSet<String>,
     storage_loaded: bool,
 }
 
@@ -622,6 +627,25 @@ impl MyBatisPlugin {
             hydrate_direct_counterpart(&mut self.cache, &proj, &root, path);
         }
         root
+    }
+
+    /// The `mybatis-pro` view is gated on `when` in plugin.toml; this sets the `javaProject`
+    /// context key for projects without pom.xml/build.gradle. Re-checked per project root.
+    fn refresh_java_project(&mut self, ctx: Option<&Invocation<'_>>) {
+        let Some(project) = self.resolve_project(ctx) else {
+            return;
+        };
+        let Ok(root) = project.root() else {
+            return;
+        };
+        if self.java_project_root.as_deref() == Some(root.as_str()) {
+            return;
+        }
+        let is_java = ["**/*.java", "**/*.kt"]
+            .iter()
+            .any(|glob| project.find_files(glob, 1).is_ok_and(|found| !found.is_empty()));
+        self.java_project_root = Some(root);
+        let _ = host::set_context(JAVA_PROJECT_KEY, is_java);
     }
 
     fn update_status_bar(&mut self, root: &str) {
@@ -1824,11 +1848,8 @@ impl Plugin for MyBatisPlugin {
         let _ = host::subscribe(EventKind::JavaClassesRedefined);
         let _ = host::subscribe(EventKind::ProjectClosed);
         self.sync_console_rules();
-        if let Ok(projects) = host::projects()
-            && let Some(first) = projects.into_iter().next()
-            && let Ok(root) = first.root()
-        {
-            self.last_project_root = Some(root.clone());
+        self.refresh_java_project(None);
+        if let Some(root) = self.last_project_root.clone() {
             self.update_status_bar(&root);
         }
         Ok(())
@@ -2950,13 +2971,31 @@ impl Plugin for MyBatisPlugin {
                 Event::ProjectClosed(closed_root) => {
                     self.transient_view_states
                         .retain(|(root, _), _| root != closed_root);
+                    if self.java_project_root.as_deref() == Some(closed_root.as_str()) {
+                        self.java_project_root = None;
+                    }
                 }
                 Event::EditorFocused(Some(path)) => {
                     if let Some(p) = host::project_of(path)
                         && let Ok(root) = p.root()
                     {
                         self.last_project_root = Some(root.clone());
+                        self.refresh_java_project(Some(ctx));
                         self.update_status_bar(&root);
+                    }
+                }
+                Event::Other { kind, data } if kind == "task-cancelled" => {
+                    let task_id = serde_json::from_str::<String>(data)
+                        .unwrap_or_else(|_| data.trim().trim_matches('"').to_owned());
+                    if !task_id.is_empty() {
+                        self.cancelled_tasks.insert(task_id.clone());
+                        host::log(
+                            LogLevel::Info,
+                            &format!("MyBatis background task cancelled: {task_id}"),
+                        );
+                        if let Some(root) = self.last_project_root.clone() {
+                            self.update_status_bar(&root);
+                        }
                     }
                 }
                 _ => {}
@@ -3129,6 +3168,15 @@ impl Providers for MyBatisPlugin {
         provide_completion_list(model, doc, at)
     }
 
+    fn inline_completions(&mut self, doc: &ProviderDoc, at: Position) -> Vec<InlineSuggestion> {
+        if !is_provider_relevant(&doc.path, &doc.language, &doc.text) {
+            return Vec::new();
+        }
+        let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
+        let model = self.cache.get_or_init(&root);
+        provide_inline_completions(model, doc, at)
+    }
+
     fn definition(&mut self, doc: &ProviderDoc, at: Position) -> Vec<Location> {
         let root = self.ensure_doc_model(&doc.path, &doc.language, &doc.text);
         let model = self.cache.get_or_init(&root);
@@ -3194,6 +3242,24 @@ impl HoverProvider for MyBatisPlugin {
             });
         }
         hover
+    }
+}
+
+impl HoverAppendProvider for MyBatisPlugin {
+    fn append_hover(&mut self, doc: &HoverDocumentation) -> Option<String> {
+        let root = self
+            .last_project_root
+            .clone()
+            .or_else(|| {
+                host::projects()
+                    .ok()
+                    .and_then(|mut ps| ps.pop())
+                    .and_then(|p| p.root().ok())
+            })
+            .or_else(|| self.cache.projects.keys().next().cloned())?;
+        self.sync_pasted_tables_into_model(&root);
+        let model = self.cache.get_or_init(&root);
+        provide_hover_append(model, doc)
     }
 }
 
@@ -3603,6 +3669,7 @@ register_plugin!(
     indexing,
     file_actions,
     hover,
+    hover_append,
     inlay_hints,
     diagnostics,
     language_features,
@@ -3611,6 +3678,7 @@ register_plugin!(
     mcp,
     providers,
     completion_list,
+    inline_completions,
     completion_resolve,
     rename
 );
@@ -3641,6 +3709,33 @@ mod tests {
         mock.add_file(
             "/project/src/main/resources/mapper/SysUserMapper.xml",
             SAMPLE_XML,
+        );
+    }
+
+    #[test]
+    fn java_project_context_key_is_false_for_a_non_java_project() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read", "clipboard", "ui.notify"]);
+        mock.set_project_root(Some("/goapp"));
+        mock.add_file("/goapp/main.go", "package main\n\nfunc main() {}\n");
+        mock.add_file("/goapp/config.yaml", "app:\n  name: demo\n");
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        assert_eq!(
+            mock.context_keys().get(JAVA_PROJECT_KEY),
+            Some(&openidea_plugin::ContextValue::Flag(false)),
+            "the mybatis-pro view must stay hidden in a Go project"
+        );
+    }
+
+    #[test]
+    fn java_project_context_key_is_true_for_a_java_project() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read", "clipboard", "ui.notify"]);
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        assert_eq!(
+            mock.context_keys().get(JAVA_PROJECT_KEY),
+            Some(&openidea_plugin::ContextValue::Flag(true))
         );
     }
 
@@ -7441,5 +7536,195 @@ public interface UserMapper {
         assert_eq!(res_denied["permissionDenied"], true);
         assert!(mock_denied.agent_tasks().is_empty());
         assert_eq!(mock_denied.clipboard().as_deref(), Some("Inspect N+1 query"));
+    }
+
+    #[test]
+    fn hover_append_augments_mapper_method_and_entity_table_column() {
+        let mock = MockHost::install();
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.ensure_project_scanned(Some(&inv));
+
+        // 1. Native hover on Mapper method appends XML <select> preview
+        let method_doc = HoverDocumentation {
+            language: "java".into(),
+            kind: "markdown".into(),
+            value: "```java\nList<SysUser> com.example.mapper.SysUserMapper.selectByStatus(String status)\n```".into(),
+        };
+        let appended = plugin
+            .append_hover(&method_doc)
+            .expect("expected hover append for SysUserMapper.selectByStatus");
+        assert!(appended.contains("selectByStatus"), "got: {appended}");
+        assert!(appended.contains("<select>"), "got: {appended}");
+        assert!(appended.contains("sys_user"), "got: {appended}");
+
+        // 2. Native hover on Entity class appends table schema
+        let entity_doc = HoverDocumentation {
+            language: "java".into(),
+            kind: "markdown".into(),
+            value: "```java\npublic class com.example.entity.SysUser\n```".into(),
+        };
+        let entity_appended = plugin
+            .append_hover(&entity_doc)
+            .expect("expected hover append for SysUser entity");
+        assert!(entity_appended.contains("sys_user"), "got: {entity_appended}");
+        assert!(entity_appended.contains("user_name"), "got: {entity_appended}");
+
+        // 3. Native hover on Entity field appends column schema
+        let field_doc = HoverDocumentation {
+            language: "java".into(),
+            kind: "markdown".into(),
+            value: "```java\nString com.example.entity.SysUser.userName\n```".into(),
+        };
+        let field_appended = plugin
+            .append_hover(&field_doc)
+            .expect("expected hover append for SysUser.userName");
+        assert!(field_appended.contains("sys_user.user_name"), "got: {field_appended}");
+
+        // 4. Unrelated hover returns None
+        let unrelated = HoverDocumentation {
+            language: "java".into(),
+            kind: "markdown".into(),
+            value: "```java\njava.lang.String\n```".into(),
+        };
+        assert!(plugin.append_hover(&unrelated).is_none());
+    }
+
+    #[test]
+    fn inline_completions_provides_ranked_variants_for_params_tags_and_skeletons() {
+        let mock = MockHost::install();
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.ensure_project_scanned(Some(&inv));
+
+        // 1. Inside #{... parameter expression inside selectByStatus
+        let xml_param = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.SysUserMapper">
+  <select id="selectByStatus" resultType="com.example.entity.SysUser">
+    SELECT * FROM sys_user WHERE status = #{st
+  </select>
+</mapper>"#;
+        let doc_param = ProviderDoc {
+            path: "/project/src/main/resources/mapper/SysUserMapper.xml".into(),
+            language: "xml".into(),
+            version: 2,
+            text: xml_param.into(),
+        };
+        let param_suggestions = plugin.inline_completions(&doc_param, Position::new(3, 46));
+        assert!(
+            param_suggestions.len() >= 2,
+            "expected multi-variant param suggestions, got: {param_suggestions:?}"
+        );
+        assert_eq!(param_suggestions[0].insert_text, "atus}");
+        assert!(
+            param_suggestions[1].insert_text.contains("jdbcType="),
+            "expected jdbcType variant, got: {:?}",
+            param_suggestions[1]
+        );
+
+        // 2. Inside statement typing `<if`
+        let xml_tag = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.SysUserMapper">
+  <select id="selectByStatus" resultType="com.example.entity.SysUser">
+    SELECT * FROM sys_user
+    <if
+  </select>
+</mapper>"#;
+        let doc_tag = ProviderDoc {
+            path: "/project/src/main/resources/mapper/SysUserMapper.xml".into(),
+            language: "xml".into(),
+            version: 3,
+            text: xml_tag.into(),
+        };
+        let tag_suggestions = plugin.inline_completions(&doc_tag, Position::new(4, 7));
+        assert!(
+            tag_suggestions.len() >= 2,
+            "expected multiple <if> variants, got: {tag_suggestions:?}"
+        );
+        assert!(
+            tag_suggestions[0].insert_text.contains("test=\"status != null"),
+            "got: {:?}",
+            tag_suggestions[0]
+        );
+
+        // 3. At <mapper> top level: suggests unimplemented findByUserName skeleton + tag variants
+        let xml_top = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.SysUserMapper">
+  <select id="selectByStatus" resultType="com.example.entity.SysUser">
+    SELECT * FROM sys_user WHERE status = #{status}
+  </select>
+  
+</mapper>"#;
+        let doc_top = ProviderDoc {
+            path: "/project/src/main/resources/mapper/SysUserMapper.xml".into(),
+            language: "xml".into(),
+            version: 4,
+            text: xml_top.into(),
+        };
+        let top_suggestions = plugin.inline_completions(&doc_top, Position::new(5, 2));
+        assert!(
+            !top_suggestions.is_empty() && top_suggestions.len() <= 8,
+            "expected 1..=8 top-level variants, got: {top_suggestions:?}"
+        );
+        assert!(
+            top_suggestions[0].insert_text.contains("findByUserName"),
+            "expected unimplemented mapper method first, got: {:?}",
+            top_suggestions[0]
+        );
+    }
+
+    #[test]
+    fn call_budget_and_task_cancelled_handled_cleanly() {
+        let mock = MockHost::install();
+        seed_mybatis_project(&mock);
+
+        // 1. Low call budget causes scan_project to yield cleanly without marking scanned = true
+        mock.set_call_budget(Some(50), 100);
+        let mut cache = ProjectCache::default();
+        let proj = host::projects().unwrap().into_iter().next().unwrap();
+        let root = scan_project(&mut cache, &proj);
+        assert!(
+            !cache.get_or_init(&root).scanned,
+            "scan_project should yield cleanly when call_budget is below safety margin"
+        );
+
+        // 2. Ample call budget completes scan_project
+        mock.set_call_budget(None, 5000);
+        let root_ok = scan_project(&mut cache, &proj);
+        assert!(
+            cache.get_or_init(&root_ok).scanned,
+            "scan_project should complete when call_budget is ample"
+        );
+
+        // 3. Low call budget causes sync_connected_database_schemas to yield with truncated = true
+        mock.set_connected_data_sources("/project", vec![openidea_plugin::ConnectedDataSource {
+            source_id: "ds-1".into(),
+            name: "Local MySQL".into(),
+            driver: "mysql".into(),
+            database: Some("app".into()),
+        }]);
+        mock.set_call_budget(None, 100);
+        let report = sync_connected_database_schemas(&proj, None, None, None, 50).unwrap();
+        assert!(
+            report.truncated,
+            "DB schema sync should mark truncated = true when call_budget is low"
+        );
+        assert_eq!(report.sources_scanned, 0);
+
+        // 4. `task-cancelled` Event::Other is handled cleanly in handle_events
+        mock.set_call_budget(None, 5000);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.last_project_root = Some(root_ok);
+        let inv = mock.invocation();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "task-cancelled".into(),
+                data: "\"mybatis-index-project\"".into(),
+            }],
+            &inv,
+        );
+        assert!(plugin.cancelled_tasks.contains("mybatis-index-project"));
     }
 }

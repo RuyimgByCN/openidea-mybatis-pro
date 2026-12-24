@@ -1,6 +1,6 @@
 [package]
 name = "openidea-mybatis-pro"
-version = "0.7.4"
+version = "0.8.0"
 edition = "2024"
 description = "Full MyBatisCodeHelperPro suite for OpenIDEA: Mapper↔XML navigation & refactoring, method-name-to-SQL completion & generation, OGNL & dynamic SQL evaluation, CRUD & incremental code generation, Java→DDL, SQL→ResultMap/Code, JOIN builder, TestCase & Mock data generation, MyBatis SQL Log → executable SQL, inspections, MCP tools, AI Skill/Prompts, and optional pure-Java SQL capture agent."
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "5af16e49c56169271f47c7f9ca46c29c2dd165b2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

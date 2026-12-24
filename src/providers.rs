@@ -26,6 +26,7 @@ use crate::parser_xml::{
 use crate::text_util::{LineIndex, ident_word_at, position_contains, simple_name, snake_to_camel};
 use openidea_plugin::file_actions::{FileAction, FileOperation};
 use openidea_plugin::hover::Hover;
+use openidea_plugin::hover_append::HoverDocumentation;
 use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
 use openidea_plugin::language_features::{
     CodeLens, DocumentLink, DocumentSymbol, FoldRange, GutterAction, Highlight, Injection,
@@ -33,7 +34,8 @@ use openidea_plugin::language_features::{
 };
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionKind, CompletionList, Document as ProviderDoc,
-    LineMarker, PrepareRename, ResolvableCompletionItem, ResolvableCompletionList,
+    InlineSuggestion, LineMarker, PrepareRename, ResolvableCompletionItem,
+    ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchItem, SearchPage, SearchTarget};
 use openidea_plugin::{Error, Location, PickItem, Position, Range, TextEdit, host};
@@ -4610,4 +4612,624 @@ pub fn resolve_completion_item(
         });
     }
     out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Checks if `needle` appears in `haystack` bounded by non-identifier characters.
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let right_ok = pos + nlen == bytes.len() || !is_ident_byte(bytes[pos + nlen]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Checks if `haystack` references `owner.member` or `owner#member`.
+fn contains_qualified_member(haystack: &str, owner: &str, member: &str) -> bool {
+    if owner.is_empty() || member.is_empty() {
+        return false;
+    }
+    let dot = format!("{owner}.{member}");
+    let hash = format!("{owner}#{member}");
+    contains_ident_token(haystack, &dot) || contains_ident_token(haystack, &hash)
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push_str("\n...");
+    out
+}
+
+fn format_column_line(col: &crate::model::DdlColumn) -> String {
+    let mut flags = Vec::new();
+    if col.is_pk {
+        flags.push("PK");
+    }
+    if col.auto_increment {
+        flags.push("AUTO_INCREMENT");
+    }
+    if !col.nullable {
+        flags.push("NOT NULL");
+    }
+    let flag_suffix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" _{}_", flags.join(", "))
+    };
+    let comment_suffix = if col.comment.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", col.comment.trim())
+    };
+    format!(
+        "- `{}` `{}`{}{}",
+        col.name, col.sql_type, flag_suffix, comment_suffix
+    )
+}
+
+/// Deferred augmentation of native Java/Kotlin mouse-hover documentation (API 1.26 `hover-append`).
+/// Appends MyBatis XML SQL previews for indexed Mapper interfaces/methods or synced DB table/column
+/// schemas for indexed Entity classes/fields.
+pub fn provide_hover_append(
+    model: &mut MyBatisProjectModel,
+    doc: &HoverDocumentation,
+) -> Option<String> {
+    if doc.language != "java" && doc.language != "kotlin" {
+        return None;
+    }
+    let raw = doc.value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    model.ensure_lookup();
+
+    // 1. Match indexed Mapper interfaces and their methods (prefer FQN match over simple name).
+    let mut matched_mapper: Option<MapperInterface> = None;
+    let mut matched_method_name: Option<String> = None;
+
+    for facts in model.files.values() {
+        for mapper in &facts.mappers {
+            let fqn_hit = contains_ident_token(raw, &mapper.fqn);
+            let simple_hit = !fqn_hit && contains_ident_token(raw, &mapper.simple_name);
+            if !fqn_hit && !simple_hit {
+                continue;
+            }
+            for method in &mapper.methods {
+                let explicit_member = contains_qualified_member(raw, &mapper.fqn, &method.name)
+                    || contains_qualified_member(raw, &mapper.simple_name, &method.name);
+                let call_sig = raw.contains(&format!("{}(", method.name))
+                    && contains_ident_token(raw, &method.name);
+                if explicit_member || call_sig {
+                    matched_mapper = Some(mapper.clone());
+                    matched_method_name = Some(method.name.clone());
+                    break;
+                }
+            }
+            if matched_method_name.is_some() {
+                break;
+            }
+            if matched_mapper.is_none() || fqn_hit {
+                matched_mapper = Some(mapper.clone());
+            }
+        }
+        if matched_method_name.is_some() {
+            break;
+        }
+    }
+
+    if let Some(mapper) = matched_mapper {
+        if let Some(method_name) = matched_method_name {
+            if let Some(xml) = model.xmls_for_namespace(&mapper.fqn).into_iter().next()
+                && let Some(stmt) = xml.statements.iter().find(|s| s.id == method_name)
+            {
+                let xml_file = xml
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(xml.path.as_str());
+                let mut meta = vec![format!("XML: `{xml_file}`")];
+                if let Some(rm) = stmt.result_map.as_deref() {
+                    meta.push(format!("resultMap: `{rm}`"));
+                } else if let Some(rt) = stmt.result_type.as_deref() {
+                    meta.push(format!("resultType: `{}`", simple_name(rt)));
+                }
+                let preview = truncate_preview(&stmt.raw_body, 600);
+                return Some(format!(
+                    "**MyBatis `<{}>` `{}.{}`**\n{}\n\n```xml\n{}\n```",
+                    stmt.kind.tag_name(),
+                    mapper.simple_name,
+                    stmt.id,
+                    meta.join(" · "),
+                    preview
+                ));
+            }
+            if let Some(method) = mapper.methods.iter().find(|m| m.name == method_name) {
+                if let Some(ann) = &method.sql_annotation {
+                    let preview = truncate_preview(&ann.raw_sql, 600);
+                    return Some(format!(
+                        "**MyBatis `@{:?}` `{}.{}`**\n\n```sql\n{}\n```",
+                        ann.kind, mapper.simple_name, method.name, preview
+                    ));
+                }
+                let entity = mapper
+                    .entity_type
+                    .as_deref()
+                    .and_then(|et| model.resolve_entity(et));
+                let table = entity
+                    .as_ref()
+                    .and_then(|e| model.resolve_table(&e.table_name));
+                if let Some(generated) = generate_sql_from_method_name(
+                    &method.name,
+                    entity.as_ref(),
+                    table.as_ref(),
+                    true,
+                ) {
+                    let preview = truncate_preview(&generated.xml_statement, 600);
+                    return Some(format!(
+                        "**MyBatis Method-Name SQL Preview (`{}.{}`)**\n\n```xml\n{}\n```",
+                        mapper.simple_name, method.name, preview
+                    ));
+                }
+            }
+        } else {
+            // Mapper interface hover summary
+            let xmls = model.xmls_for_namespace(&mapper.fqn);
+            let mut lines = vec![format!("**MyBatis Mapper `{}`**", mapper.fqn)];
+            if let Some(xml) = xmls.first() {
+                let xml_file = xml
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(xml.path.as_str());
+                lines.push(format!(
+                    "- XML: `{xml_file}` ({} statements, {} resultMaps)",
+                    xml.statements.len(),
+                    xml.result_maps.len()
+                ));
+            } else {
+                lines.push(format!("- Methods: {} (no XML mapper bound)", mapper.methods.len()));
+            }
+            if let Some(et) = mapper.entity_type.as_deref() {
+                if let Some(ent) = model.resolve_entity(et) {
+                    lines.push(format!("- Entity: `{}` → table `{}`", ent.simple_name, ent.table_name));
+                } else {
+                    lines.push(format!("- Entity: `{}`", simple_name(et)));
+                }
+            }
+            return Some(lines.join("\n"));
+        }
+    }
+
+    // 2. Match indexed Entity classes and their fields -> synced DB / DDL table & column schema.
+    let mut matched_entity: Option<EntityClass> = None;
+    let mut matched_field_name: Option<String> = None;
+
+    for facts in model.files.values() {
+        for entity in &facts.entities {
+            let fqn_hit = contains_ident_token(raw, &entity.fqn);
+            let simple_hit = !fqn_hit && contains_ident_token(raw, &entity.simple_name);
+            if !fqn_hit && !simple_hit {
+                continue;
+            }
+            for field in &entity.fields {
+                if contains_qualified_member(raw, &entity.fqn, &field.name)
+                    || contains_qualified_member(raw, &entity.simple_name, &field.name)
+                {
+                    matched_entity = Some(entity.clone());
+                    matched_field_name = Some(field.name.clone());
+                    break;
+                }
+            }
+            if matched_field_name.is_some() {
+                break;
+            }
+            if matched_entity.is_none() || fqn_hit {
+                matched_entity = Some(entity.clone());
+            }
+        }
+        if matched_field_name.is_some() {
+            break;
+        }
+    }
+
+    if let Some(entity) = matched_entity {
+        let table = model.resolve_table(&entity.table_name);
+        if let Some(field_name) = matched_field_name
+            && let Some(field) = entity.fields.iter().find(|f| f.name == field_name)
+        {
+            let col_info = table.as_ref().and_then(|t| {
+                t.columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&field.column_name))
+            });
+            let mut lines = vec![format!(
+                "**MyBatis Column `{}.{}`**",
+                entity.table_name, field.column_name
+            )];
+            if let Some(col) = col_info {
+                lines.push(format_column_line(col));
+            } else {
+                lines.push(format!(
+                    "- Java field: `{}` (`{}`){}",
+                    field.name,
+                    field.java_type,
+                    if field.is_pk { " _PK_" } else { "" }
+                ));
+            }
+            if let Some(t) = &table
+                && !t.source.is_empty()
+            {
+                lines.push(format!("- Schema source: `{}`", t.source));
+            }
+            return Some(lines.join("\n"));
+        }
+
+        // Entity class hover -> table schema summary
+        let mut lines = vec![format!(
+            "**MyBatis Table `{}`** (Entity `{}`)",
+            entity.table_name, entity.simple_name
+        )];
+        if let Some(t) = table {
+            if !t.comment.trim().is_empty() {
+                lines.push(format!("_{}_", t.comment.trim()));
+            }
+            let total = t.columns.len();
+            for col in t.columns.iter().take(10) {
+                lines.push(format_column_line(col));
+            }
+            if total > 10 {
+                lines.push(format!("- _...and {} more columns_", total - 10));
+            }
+        } else {
+            let total = entity.fields.len();
+            for f in entity.fields.iter().take(10) {
+                lines.push(format!(
+                    "- `{}` → `{}` (`{}`)",
+                    f.column_name, f.name, f.java_type
+                ));
+            }
+            if total > 10 {
+                lines.push(format!("- _...and {} more fields_", total - 10));
+            }
+        }
+        return Some(lines.join("\n"));
+    }
+
+    None
+}
+
+/// Multi-variant inline ghost text suggestions for MyBatis XML mappers (API 1.26 `inline-completions`).
+/// Returns up to 8 ranked `InlineSuggestion`s (best first).
+pub fn provide_inline_completions(
+    model: &mut MyBatisProjectModel,
+    doc: &ProviderDoc,
+    at: Position,
+) -> Vec<InlineSuggestion> {
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let Some(xml) = model.file_xml(&doc.path).cloned() else {
+        return Vec::new();
+    };
+    model.ensure_lookup();
+
+    let li = LineIndex::new(&doc.text);
+    let caret_offset = li.offset(&doc.text, at).unwrap_or(doc.text.len()).min(doc.text.len());
+    let line_start = li
+        .offset(&doc.text, Position::new(at.line, 0))
+        .unwrap_or(0)
+        .min(caret_offset);
+    let prefix = &doc.text[line_start..caret_offset];
+    let trimmed = prefix.trim_start();
+    let indent: String = prefix
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+
+    let mapper = model.mappers_for_fqn(&xml.namespace).into_iter().next().cloned();
+    let entity = mapper
+        .as_ref()
+        .and_then(|m| m.entity_type.as_deref())
+        .and_then(|et| model.resolve_entity(et));
+    let table = entity
+        .as_ref()
+        .and_then(|e| model.resolve_table(&e.table_name));
+
+    let enclosing_stmt = xml
+        .statements
+        .iter()
+        .find(|s| position_contains(s.full_range, at));
+
+    let mut out: Vec<InlineSuggestion> = Vec::new();
+    let push_unique = |out: &mut Vec<InlineSuggestion>, text: String, replace: Option<Range>| {
+        if !text.is_empty() && !out.iter().any(|s| s.insert_text == text) && out.len() < 8 {
+            out.push(InlineSuggestion {
+                insert_text: text,
+                replace,
+            });
+        }
+    };
+
+    // Context 1: Inside #{... or ${... parameter placeholder
+    if let Some(open_idx) = prefix.rfind("#{")
+        && !prefix[open_idx..].contains('}')
+    {
+        let typed = &prefix[open_idx + 2..];
+        let method = enclosing_stmt.and_then(|st| {
+            mapper
+                .as_ref()
+                .and_then(|m| m.methods.iter().find(|mm| mm.name == st.id))
+        });
+
+        if let Some(m) = method {
+            for p in &m.params {
+                let pname = p.param_annotation.as_deref().unwrap_or(&p.name);
+                if pname.starts_with(typed) {
+                    let rest = &pname[typed.len()..];
+                    push_unique(&mut out, format!("{rest}}}"), None);
+                    let jdbc = java_type_to_jdbc_hint(&p.java_type);
+                    push_unique(&mut out, format!("{rest}, jdbcType={jdbc}}}"), None);
+                }
+            }
+        }
+        if let Some(ent) = &entity {
+            for f in ent.fields.iter().take(6) {
+                if f.name.starts_with(typed) {
+                    let rest = &f.name[typed.len()..];
+                    push_unique(&mut out, format!("{rest}}}"), None);
+                }
+            }
+        }
+        if out.is_empty() {
+            for fallback in ["id", "status", "name"] {
+                if fallback.starts_with(typed) {
+                    push_unique(&mut out, format!("{}}}", &fallback[typed.len()..]), None);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Resolve sample param & column for dynamic SQL tag templates
+    let sample_method = enclosing_stmt.and_then(|st| {
+        mapper
+            .as_ref()
+            .and_then(|m| m.methods.iter().find(|mm| mm.name == st.id))
+    });
+    let sample_param = sample_method
+        .and_then(|m| m.params.first())
+        .map(|p| p.param_annotation.as_deref().unwrap_or(&p.name).to_owned())
+        .or_else(|| entity.as_ref().and_then(|e| e.fields.first()).map(|f| f.name.clone()))
+        .unwrap_or_else(|| "status".to_owned());
+    let sample_col = entity
+        .as_ref()
+        .and_then(|e| {
+            e.fields
+                .iter()
+                .find(|f| f.name == sample_param)
+                .or_else(|| e.fields.first())
+                .map(|f| f.column_name.clone())
+        })
+        .unwrap_or_else(|| sample_param.clone());
+    let first_sql_frag = xml.sql_fragments.first().map(|f| f.id.as_str());
+
+    // Context 2: Inside a SQL statement body (<select>, <insert>, <update>, <delete>)
+    if let Some(stmt) = enclosing_stmt {
+        let mut tag_candidates: Vec<String> = Vec::new();
+        tag_candidates.push(format!(
+            "<if test=\"{sample_param} != null and {sample_param} != ''\">\n{indent}    AND {sample_col} = #{{{sample_param}}}\n{indent}</if>"
+        ));
+        tag_candidates.push(format!(
+            "<if test=\"{sample_param} != null\">\n{indent}    AND {sample_col} = #{{{sample_param}}}\n{indent}</if>"
+        ));
+        tag_candidates.push(format!(
+            "<where>\n{indent}    <if test=\"{sample_param} != null\">\n{indent}        AND {sample_col} = #{{{sample_param}}}\n{indent}    </if>\n{indent}</where>"
+        ));
+        tag_candidates.push(format!(
+            "<foreach collection=\"list\" item=\"item\" open=\"(\" separator=\",\" close=\")\">\n{indent}    #{{item}}\n{indent}</foreach>"
+        ));
+        if let Some(frag_id) = first_sql_frag {
+            tag_candidates.push(format!("<include refid=\"{frag_id}\"/>"));
+        }
+        if matches!(stmt.kind, StatementKind::Update) {
+            tag_candidates.push(format!(
+                "<set>\n{indent}    <if test=\"{sample_param} != null\">{sample_col} = #{{{sample_param}}},</if>\n{indent}</set>"
+            ));
+        }
+        tag_candidates.push(format!(
+            "<choose>\n{indent}    <when test=\"{sample_param} != null\">\n{indent}        AND {sample_col} = #{{{sample_param}}}\n{indent}    </when>\n{indent}    <otherwise>\n{indent}        AND 1 = 1\n{indent}    </otherwise>\n{indent}</choose>"
+        ));
+        tag_candidates.push(format!(
+            "<trim prefix=\"WHERE\" prefixOverrides=\"AND |OR \">\n{indent}    \n{indent}</trim>"
+        ));
+
+        if trimmed.starts_with('<') {
+            for cand in tag_candidates {
+                if cand.starts_with(trimmed) {
+                    push_unique(&mut out, cand[trimmed.len()..].to_owned(), None);
+                }
+            }
+            return out;
+        }
+
+        // Empty or whitespace-only line inside statement: offer SQL skeleton + top dynamic tags
+        if trimmed.is_empty() {
+            if matches!(stmt.kind, StatementKind::Select)
+                && stmt.raw_body.trim().is_empty()
+                && let Some(tbl_name) = table
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .or_else(|| entity.as_ref().map(|e| e.table_name.as_str()))
+            {
+                let cols = table
+                    .as_ref()
+                    .map(|t| {
+                        t.columns
+                            .iter()
+                            .take(6)
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "*".to_owned());
+                push_unique(
+                    &mut out,
+                    format!("SELECT {cols}\n{indent}FROM {tbl_name}\n{indent}WHERE {sample_col} = #{{{sample_param}}}"),
+                    None,
+                );
+            }
+            for cand in tag_candidates {
+                push_unique(&mut out, cand, None);
+            }
+            return out;
+        }
+
+        return out;
+    }
+
+    // Context 3: At <mapper> top level — offer unimplemented Mapper method skeletons & XML tag templates
+    let existing_ids: std::collections::BTreeSet<&str> =
+        xml.statements.iter().map(|s| s.id.as_str()).collect();
+    let mut top_candidates: Vec<String> = Vec::new();
+
+    if let Some(m) = &mapper {
+        for method in &m.methods {
+            if existing_ids.contains(method.name.as_str()) || method.sql_annotation.is_some() {
+                continue;
+            }
+            if let Some(gen_sql) =
+                generate_sql_from_method_name(&method.name, entity.as_ref(), table.as_ref(), true)
+            {
+                top_candidates.push(gen_sql.xml_statement.trim().to_owned());
+            } else {
+                let tag = infer_statement_tag_for_method(&method.name);
+                let result_attr = if tag == "select" {
+                    if let Some(rm) = xml.result_maps.first() {
+                        format!(" resultMap=\"{}\"", rm.id)
+                    } else if let Some(ent) = &entity {
+                        format!(" resultType=\"{}\"", ent.fqn)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                let tbl_name = table
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .or_else(|| entity.as_ref().map(|e| e.table_name.as_str()))
+                    .unwrap_or("table_name");
+                let where_clause = method
+                    .params
+                    .first()
+                    .map(|p| {
+                        let pn = p.param_annotation.as_deref().unwrap_or(&p.name);
+                        format!("WHERE {pn} = #{{{pn}}}")
+                    })
+                    .unwrap_or_else(|| "WHERE id = #{id}".to_owned());
+                let body = match tag {
+                    "select" => format!("SELECT * FROM {tbl_name} {where_clause}"),
+                    "delete" => format!("DELETE FROM {tbl_name} {where_clause}"),
+                    "update" => format!("UPDATE {tbl_name} SET {sample_col} = #{{{sample_param}}} {where_clause}"),
+                    _ => format!("INSERT INTO {tbl_name} ({sample_col}) VALUES (#{{{sample_param}}})"),
+                };
+                top_candidates.push(format!(
+                    "<{tag} id=\"{}\"{result_attr}>\n{indent}    {body}\n{indent}</{tag}>",
+                    method.name
+                ));
+            }
+            if top_candidates.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    // Always include generic MyBatis XML top-level tag skeletons as lower-ranked variants
+    let generic_result_attr = xml
+        .result_maps
+        .first()
+        .map(|rm| format!(" resultMap=\"{}\"", rm.id))
+        .or_else(|| entity.as_ref().map(|e| format!(" resultType=\"{}\"", e.fqn)))
+        .unwrap_or_default();
+    let tbl_name = table
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .or_else(|| entity.as_ref().map(|e| e.table_name.as_str()))
+        .unwrap_or("table_name");
+    top_candidates.push(format!(
+        "<select id=\"selectById\"{generic_result_attr}>\n{indent}    SELECT * FROM {tbl_name} WHERE id = #{{id}}\n{indent}</select>"
+    ));
+    top_candidates.push(format!(
+        "<insert id=\"insert\">\n{indent}    INSERT INTO {tbl_name} ({sample_col}) VALUES (#{{{sample_param}}})\n{indent}</insert>"
+    ));
+    top_candidates.push(format!(
+        "<update id=\"updateById\">\n{indent}    UPDATE {tbl_name} SET {sample_col} = #{{{sample_param}}} WHERE id = #{{id}}\n{indent}</update>"
+    ));
+    top_candidates.push(format!(
+        "<delete id=\"deleteById\">\n{indent}    DELETE FROM {tbl_name} WHERE id = #{{id}}\n{indent}</delete>"
+    ));
+    top_candidates.push(format!(
+        "<sql id=\"Base_Column_List\">\n{indent}    id, {sample_col}\n{indent}</sql>"
+    ));
+
+    if trimmed.starts_with('<') {
+        for cand in top_candidates {
+            if cand.starts_with(trimmed) {
+                push_unique(&mut out, cand[trimmed.len()..].to_owned(), None);
+            }
+        }
+    } else if trimmed.is_empty() {
+        for cand in top_candidates {
+            push_unique(&mut out, cand, None);
+        }
+    }
+
+    out
+}
+
+fn infer_statement_tag_for_method(method_name: &str) -> &'static str {
+    let lower = method_name.to_ascii_lowercase();
+    if lower.starts_with("insert") || lower.starts_with("add") || lower.starts_with("save") {
+        "insert"
+    } else if lower.starts_with("update") || lower.starts_with("modify") || lower.starts_with("set") {
+        "update"
+    } else if lower.starts_with("delete") || lower.starts_with("remove") {
+        "delete"
+    } else {
+        "select"
+    }
+}
+
+fn java_type_to_jdbc_hint(java_type: &str) -> &'static str {
+    match simple_name(java_type) {
+        "Long" | "long" => "BIGINT",
+        "Integer" | "int" => "INTEGER",
+        "Boolean" | "boolean" => "BOOLEAN",
+        "BigDecimal" => "DECIMAL",
+        "LocalDateTime" | "Timestamp" | "Date" => "TIMESTAMP",
+        "LocalDate" => "DATE",
+        _ => "VARCHAR",
+    }
 }

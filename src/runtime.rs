@@ -1,4 +1,7 @@
+use crate::index::call_budget_low;
 use crate::model::{DdlColumn, DdlTable, ForeignKeyRef, MyBatisConfig, SqlDialect};
+
+pub const DB_SYNC_CALL_BUDGET_MARGIN_MS: u32 = 300;
 use crate::parser_ddl::{parse_sql_type_str, sql_type_to_java};
 use crate::text_util::snake_to_camel;
 use openidea_plugin::{
@@ -377,11 +380,15 @@ pub fn sync_connected_database_schemas(
     let task = host::begin_task("Syncing live database schemas", true);
     let mut report = DbSyncReport::default();
 
-    for src in &target_sources {
+    'sources: for src in &target_sources {
         if task.is_cancelled() || report.tables.len() >= cap {
             if report.tables.len() >= cap {
                 report.truncated = true;
             }
+            break;
+        }
+        if call_budget_low(DB_SYNC_CALL_BUDGET_MARGIN_MS) {
+            report.truncated = true;
             break;
         }
         report.sources_scanned += 1;
@@ -416,7 +423,11 @@ pub fn sync_connected_database_schemas(
                 if report.tables.len() >= cap {
                     report.truncated = true;
                 }
-                break;
+                break 'sources;
+            }
+            if call_budget_low(DB_SYNC_CALL_BUDGET_MARGIN_MS) {
+                report.truncated = true;
+                break 'sources;
             }
             let summaries = match project.database_tables(&src.source_id, &schema_name) {
                 Ok(v) => v,
@@ -432,11 +443,15 @@ pub fn sync_connected_database_schemas(
 
             for summary in summaries {
                 if task.is_cancelled() {
-                    break;
+                    break 'sources;
+                }
+                if call_budget_low(DB_SYNC_CALL_BUDGET_MARGIN_MS) {
+                    report.truncated = true;
+                    break 'sources;
                 }
                 if report.tables.len() >= cap {
                     report.truncated = true;
-                    break;
+                    break 'sources;
                 }
                 if !summary.kind.is_empty()
                     && !matches!(

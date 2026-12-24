@@ -14,6 +14,23 @@ const MAX_CACHED_FILES: usize = 3_000;
 const MAX_RAW_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_RAW_SOURCES: usize = 200;
 
+pub const INDEX_CALL_BUDGET_MARGIN_MS: u32 = 300;
+
+/// Returns true when the remaining host call budget is within `margin_ms` of either
+/// the answer deadline or hard interrupt deadline (API 1.26).
+pub fn call_budget_low(margin_ms: u32) -> bool {
+    let budget = host::call_budget();
+    if budget.interrupt_ms <= margin_ms {
+        return true;
+    }
+    if let Some(answer_ms) = budget.answer_ms
+        && answer_ms <= margin_ms
+    {
+        return true;
+    }
+    false
+}
+
 fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     let h = haystack.as_bytes();
     if needle.is_empty() || h.len() < needle.len() {
@@ -545,6 +562,7 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     let root = project.root().unwrap_or_else(|_| "/".to_owned());
     let task = host::begin_task("Indexing MyBatis project", true);
     let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut budget_yielded = false;
     let excludes: Vec<String> = vec![
         "**/target/**".into(),
         "**/build/**".into(),
@@ -566,6 +584,10 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     ];
     for (idx_q, &(pattern, include, case_sensitive, limit)) in search_specs.iter().enumerate() {
         if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
+            break;
+        }
+        if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+            budget_yielded = true;
             break;
         }
         task.report(idx_q as u32, None, Some("Searching MyBatis files"));
@@ -590,40 +612,50 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     }
 
     // Phase 2: Targeted filename globs (covers convention-named Mappers/Entities even when search index isn't warm).
-    for glob in [
-        "**/*Mapper.xml",
-        "**/*mapper.xml",
-        "**/*Dao.xml",
-        "**/mybatis*.xml",
-        "**/*Mapper.java",
-        "**/*Dao.java",
-        "**/*Mapper.kt",
-        "**/*Dao.kt",
-        "**/application*.yml",
-        "**/application*.yaml",
-        "**/application*.properties",
-        "**/*.sql",
-    ] {
-        if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
-            break;
-        }
-        task.report(0, None, Some("Scanning Mapper filenames"));
-        if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES_PER_GLOB) {
-            for p in found {
-                if should_index_path(&p) {
-                    paths.insert(p);
-                }
-                if paths.len() >= MAX_TOTAL_SCAN_FILES {
-                    break;
+    if !budget_yielded {
+        for glob in [
+            "**/*Mapper.xml",
+            "**/*mapper.xml",
+            "**/*Dao.xml",
+            "**/mybatis*.xml",
+            "**/*Mapper.java",
+            "**/*Dao.java",
+            "**/*Mapper.kt",
+            "**/*Dao.kt",
+            "**/application*.yml",
+            "**/application*.yaml",
+            "**/application*.properties",
+            "**/*.sql",
+        ] {
+            if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
+                break;
+            }
+            if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+                budget_yielded = true;
+                break;
+            }
+            task.report(0, None, Some("Scanning Mapper filenames"));
+            if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES_PER_GLOB) {
+                for p in found {
+                    if should_index_path(&p) {
+                        paths.insert(p);
+                    }
+                    if paths.len() >= MAX_TOTAL_SCAN_FILES {
+                        break;
+                    }
                 }
             }
         }
     }
 
     // Fallback for small repos or non-standard naming / mock hosts where search_text is unavailable.
-    if !task.is_cancelled() && paths.len() < 100 {
+    if !task.is_cancelled() && !budget_yielded && paths.len() < 100 {
         for (glob, limit) in [("**/*.java", 400u32), ("**/*.kt", 200u32), ("**/*.xml", 200u32)] {
             if task.is_cancelled() || paths.len() >= MAX_TOTAL_SCAN_FILES {
+                break;
+            }
+            if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+                budget_yielded = true;
                 break;
             }
             if let Ok(found) = project.find_files(glob, limit) {
@@ -639,10 +671,14 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         }
     }
 
-    // Phase 3: Read & parse collected files with cancellation support.
+    // Phase 3: Read & parse collected files with cancellation and call-budget support.
     let total = paths.len();
     for (idx_i, path) in paths.iter().enumerate() {
         if task.is_cancelled() {
+            break;
+        }
+        if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+            budget_yielded = true;
             break;
         }
         if idx_i % 20 == 0 {
@@ -660,7 +696,7 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
     }
 
     // Phase 4: Resolve Mapper/Entity pairs referenced by XMLs that weren't matched yet (up to 150 simple names).
-    let missing_names: Vec<String> = if task.is_cancelled() {
+    let missing_names: Vec<String> = if task.is_cancelled() || budget_yielded {
         Vec::new()
     } else {
         let model = cache.get_or_init(&root);
@@ -703,10 +739,14 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         wanted.into_iter().take(150).collect()
     };
 
-    if !task.is_cancelled() && paths.len() < MAX_TOTAL_SCAN_FILES {
+    if !task.is_cancelled() && !budget_yielded && paths.len() < MAX_TOTAL_SCAN_FILES {
         let mut fetched_count = paths.len();
         for (idx_s, simple) in missing_names.into_iter().enumerate() {
             if task.is_cancelled() || fetched_count >= MAX_TOTAL_SCAN_FILES {
+                break;
+            }
+            if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+                budget_yielded = true;
                 break;
             }
             if idx_s % 10 == 0 {
@@ -733,14 +773,14 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
         }
     }
 
-    let cancelled = task.is_cancelled();
-    let frameworks = if cancelled {
+    let stopped_early = task.is_cancelled() || budget_yielded;
+    let frameworks = if stopped_early {
         Vec::new()
     } else {
         detect_frameworks_from_build(project)
     };
     let model = cache.get_or_init(&root);
-    if !cancelled {
+    if !stopped_early {
         model.scanned = true;
         model.detected_frameworks = frameworks;
     }
