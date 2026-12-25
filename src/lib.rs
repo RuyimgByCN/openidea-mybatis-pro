@@ -7727,4 +7727,183 @@ public interface UserMapper {
         );
         assert!(plugin.cancelled_tasks.contains("mybatis-index-project"));
     }
+
+    #[test]
+    fn issues_4_6_7_and_3_regression_end_to_end() {
+        let manifest = include_str!("../plugin.toml");
+        let sb_section = manifest
+            .split("[[contributes.statusBar]]")
+            .nth(1)
+            .and_then(|s| s.split("\n[").next())
+            .expect("statusBar section");
+        assert!(
+            sb_section.contains("when = \"workspaceContains:pom.xml"),
+            "statusBar should declare Java-project when condition (API 1.26)"
+        );
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+            "events",
+        ]);
+        mock.add_file("/project/pom.xml", "<project/>");
+        let po_src = r#"package com.cttnet.microservice.task.entity.po;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import lombok.Data;
+
+/**
+ * 全省工单管控记录日志表
+ */
+@TableName(value = "t_hwt_bill_control_log")
+@Data
+public class BillControlLog extends BaseInfoModel {
+    private static final long serialVersionUID = 1L;
+
+    /**
+     * 主键ID
+     */
+    @TableId(value = "S_ID")
+    private String id;
+
+    /**
+     * 工单状态 (0-待处理, 1-已完成)
+     */
+    @TableField(value = "S_STATUS")
+    private Integer status;
+}
+"#;
+        let other_po_src = r#"package com.cttnet.microservice.task.entity.po;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.TableField;
+import lombok.Data;
+
+@TableName("t_unrelated")
+@Data
+public class UnrelatedPo {
+    @TableField("S_NAME")
+    private String name;
+}
+"#;
+        let mapper_src = r#"package com.cttnet.microservice.task.mapper;
+import com.github.yulichang.base.MPJBaseMapper;
+import com.cttnet.microservice.task.entity.po.BillControlLog;
+
+public interface BillControlLogMapper extends MPJBaseMapper<BillControlLog> {
+}
+"#;
+        let feign_src = r#"package com.cttnet.microservice.task.feign;
+import com.baomidou.mybatisplus.core.metadata.IPage;
+import org.springframework.cloud.openfeign.FeignClient;
+
+@FeignClient("bill-service")
+public interface BillFeignClient {
+    IPage<String> listBills();
+}
+"#;
+        let service_src = r#"package com.cttnet.microservice.task.service;
+import com.baomidou.mybatisplus.extension.service.IService;
+import com.cttnet.microservice.task.entity.po.BillControlLog;
+
+public interface BillControlLogService extends IService<BillControlLog> {}
+"#;
+        let xml_src = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.cttnet.microservice.task.mapper.BillControlLogMapper">
+  <select id="selectRecent" resultType="com.cttnet.microservice.task.entity.po.BillControlLog">
+    SELECT x.S_ID as id, -- 按「工单」统计
+           x.S_STATUS as status
+    FROM t_hwt_bill_control_log x
+    WHERE
+      <if test="status != null">
+        -- 「按状态」筛选
+        AND x.S_STATUS = #{status}
+        AND x.D_HANDLE_TIME &gt;= NOW() - INTERVAL 5 MINUTE
+      </if>
+  </select>
+</mapper>"#;
+
+        mock.add_file("/project/src/main/java/com/cttnet/microservice/task/entity/po/BillControlLog.java", po_src);
+        mock.add_file("/project/src/main/java/com/cttnet/microservice/task/entity/po/UnrelatedPo.java", other_po_src);
+        mock.add_file("/project/src/main/java/com/cttnet/microservice/task/mapper/BillControlLogMapper.java", mapper_src);
+        mock.add_file("/project/src/main/java/com/cttnet/microservice/task/feign/BillFeignClient.java", feign_src);
+        mock.add_file("/project/src/main/java/com/cttnet/microservice/task/service/BillControlLogService.java", service_src);
+        let xml_path = "/project/src/main/resources/mapper/BillControlLogMapper.xml";
+        mock.add_file(xml_path, xml_src);
+
+        let mut plugin = MyBatisPlugin::default();
+        let inv = mock.invocation();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+
+        // Issue #4: FeignClient and IService excluded; PO fields parsed; mapper filter narrows entities
+        let ctx_raw = plugin
+            .call(
+                "get_mybatis_context",
+                r#"{"mapper":"BillControlLogMapper","includeStatements":false}"#,
+                &inv,
+            )
+            .unwrap();
+        let ctx_val: Value = serde_json::from_str(&ctx_raw).unwrap();
+        let mappers = ctx_val["mappers"].as_array().unwrap();
+        assert_eq!(mappers.len(), 1);
+        assert_eq!(
+            mappers[0]["fqn"],
+            "com.cttnet.microservice.task.mapper.BillControlLogMapper"
+        );
+        let entities = ctx_val["entities"].as_array().unwrap();
+        assert_eq!(entities.len(), 1, "mapper filter must narrow entities: {entities:?}");
+        assert_eq!(entities[0]["fields"].as_array().unwrap().len(), 2);
+
+        // Full unfiltered context still excludes Feign & IService from mappers
+        let all_ctx_raw = plugin
+            .call("get_mybatis_context", r#"{"includeStatements":false}"#, &inv)
+            .unwrap();
+        let all_ctx: Value = serde_json::from_str(&all_ctx_raw).unwrap();
+        assert_eq!(all_ctx["mappers"].as_array().unwrap().len(), 1);
+        assert_eq!(all_ctx["entities"].as_array().unwrap().len(), 2);
+
+        // Issue #4: java_to_ddl emits full columns + Javadoc comments
+        let ddl_raw = plugin
+            .call(
+                "generate_mybatis_code",
+                r#"{"mode":"java_to_ddl","entityName":"com.cttnet.microservice.task.entity.po.BillControlLog","dialect":"mysql"}"#,
+                &inv,
+            )
+            .unwrap();
+        let ddl_val: Value = serde_json::from_str(&ddl_raw).unwrap();
+        let ddl = ddl_val["ddl"].as_str().unwrap();
+        assert!(ddl.contains("`S_ID`"), "DDL missing S_ID: {ddl}");
+        assert!(ddl.contains("`S_STATUS`"), "DDL missing S_STATUS: {ddl}");
+        assert!(ddl.contains("主键ID"), "DDL missing Javadoc comment: {ddl}");
+
+        // Issues #6 & #7: run_mybatis_sql handles Chinese UTF-8 cleanly and unescapes &gt;= -> >=
+        let sql_raw = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"com.cttnet.microservice.task.mapper.BillControlLogMapper","statementId":"selectRecent","params":{"status":1}}"#,
+                &inv,
+            )
+            .unwrap();
+        let sql_val: Value = serde_json::from_str(&sql_raw).unwrap();
+        let exec_sql = sql_val["executableSql"].as_str().unwrap();
+        assert!(
+            exec_sql.contains("D_HANDLE_TIME >= NOW() - INTERVAL 5 MINUTE"),
+            "expected unescaped >= in executableSql: {exec_sql}"
+        );
+        assert!(!exec_sql.contains("&gt;="), "unexpected raw entity in executableSql: {exec_sql}");
+
+        // Issue #6: providers raw_where_to_tag_quickfix does not panic on Chinese UTF-8 SQL
+        let xml_doc = ProviderDoc {
+            path: xml_path.into(),
+            language: "xml".into(),
+            version: 1,
+            text: xml_src.into(),
+        };
+        let actions = plugin.code_actions(&xml_doc, Range::new(Position::new(6, 4), Position::new(6, 9)));
+        assert!(
+            actions.iter().any(|a| a.title.contains("<where>")),
+            "expected raw WHERE quickfix on Chinese SQL without panic: {actions:?}"
+        );
+    }
 }

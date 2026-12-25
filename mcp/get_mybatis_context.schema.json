@@ -3,11 +3,15 @@
   "properties": {
     "mapper": {
       "type": "string",
-      "description": "Optional mapper simple name, FQN, or XML path filter."
+      "description": "Optional mapper simple name, FQN, or XML path filter (also narrows related entities and tables)."
     },
     "table": {
       "type": "string",
       "description": "Optional table name filter for DDL/Entity schema details."
+    },
+    "entity": {
+      "type": "string",
+      "description": "Optional entity simple name, FQN, or path filter."
     },
     "includeStatements": {
       "type": "boolean",

@@ -1,6 +1,6 @@
 # MyBatisCodeHelperPro for OpenIDEA (`ruyimg.mybatis-pro`)
 
-Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.7.0`, `engines.openidea = "^1.23"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, SQL log restoration, optional Java 8 runtime SQL capture, MCP tools, and AI Skills.
+Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.1`, `engines.openidea = "^1.26"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, SQL log restoration, optional Java 8 runtime SQL capture, MCP tools, and AI Skills.
 
 ## Features
 
@@ -24,8 +24,21 @@ Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.7.0`, `engines.ope
 6. **SQL Log → Executable SQL & Console Highlighting**
    - Parses MyBatis / MyBatis-Plus / Druid / P6Spy logs (`Preparing:` + `Parameters:`) with `ignoredLogTables` filtering, highlights console output, and includes an optional pure-Java 8 loopback SQL capture agent (`agent-src/` -> `agent/openidea-mybatis-agent.jar`).
 7. **Dynamic SQL Evaluator, MCP Tools & AI Skill**
-   - Evaluates `<if>`, `<choose>`, `<where>`, `<set>`, `<trim>`, `<foreach>`, `<bind>`, `<include>`, indexed/nested expressions, and OGNL against JSON parameters.
-   - Exposes 5 MCP tools (`get_mybatis_context`, `validate_mybatis_mapper`, `run_mybatis_sql`, `generate_mybatis_code`, `convert_mybatis_log`) plus `skills/mybatis-pro/SKILL.md` and Codex / Claude Code / Cursor skill export.
+   - Evaluates `<if>`, `<choose>`, `<where>`, `<set>`, `<trim>`, `<foreach>`, `<bind>`, `<include>`, indexed/nested expressions, XML entity unescaping, and OGNL against JSON parameters.
+   - Exposes 6 MCP tools (`get_mybatis_context`, `validate_mybatis_mapper`, `run_mybatis_sql`, `generate_mybatis_code`, `convert_mybatis_log`, `execute_mybatis_sql`) plus `skills/mybatis-pro/SKILL.md` and Codex / Claude Code / Cursor skill export.
+
+## Multi-Project MCP Usage (`projectPath`)
+
+Project routing and `get_workspace_roots` are handled by **OpenIDEA's built-in IDE MCP Server** before requests are dispatched to plugin tools:
+
+1. **Resolution order**:
+   1. Explicit `projectPath` argument on the tool call (absolute path inside any project open in OpenIDEA or served in the background under *Settings › Agents › IDE MCP Server*).
+   2. The connection's bound project (`openidea --mcp-stdio --project /path/to/project`, HTTP header `X-OpenIDEA-Project`, or query `?project=`).
+   3. Automatic fallback when **exactly one** project is open/served.
+   4. Otherwise OpenIDEA returns an error (`-32602` / `-32001`) listing currently open projects.
+2. **Recommended multi-project setup**:
+   - **HTTP MCP** (`http://127.0.0.1:26371/mcp`): automatically binds to the active window project when `projectPath` is omitted, and lets a single connection switch across multiple open/served projects by passing `projectPath` per call.
+   - **Stdio MCP** (`openidea --mcp-stdio`): pass `--project /path/to/default-project` if you want a default project bound for calls without `projectPath`; otherwise every call (including OpenIDEA's built-in `get_workspace_roots`) requires `projectPath`.
 
 ## Capabilities & Permissions
 

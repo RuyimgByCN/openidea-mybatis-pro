@@ -836,9 +836,14 @@ fn eval_xml_nodes(
     branches: &mut Vec<String>,
 ) -> String {
     let mut out = String::new();
+    let mut text_buf = String::new();
     let mut pos = 0usize;
     while pos < body.len() {
         if body[pos..].starts_with("<!--") {
+            if !text_buf.is_empty() {
+                out.push_str(&decode_xml_entities(&text_buf));
+                text_buf.clear();
+            }
             if let Some(end) = body[pos + 4..].find("-->") {
                 pos += 4 + end + 3;
                 continue;
@@ -846,6 +851,10 @@ fn eval_xml_nodes(
             break;
         }
         if body[pos..].starts_with("<![CDATA[") {
+            if !text_buf.is_empty() {
+                out.push_str(&decode_xml_entities(&text_buf));
+                text_buf.clear();
+            }
             if let Some(end) = body[pos + 9..].find("]]>") {
                 out.push_str(&body[pos + 9..pos + 9 + end]);
                 pos += 9 + end + 3;
@@ -854,6 +863,10 @@ fn eval_xml_nodes(
         }
         if body.as_bytes()[pos] == b'<' && !body[pos..].starts_with("</") {
             if let Some((tag, attrs_str, inner_opt, next_pos)) = read_xml_element(body, pos) {
+                if !text_buf.is_empty() {
+                    out.push_str(&decode_xml_entities(&text_buf));
+                    text_buf.clear();
+                }
                 match tag.as_str() {
                     "if" => {
                         if let Some(test) = extract_attr_simple(&attrs_str, "test") {
@@ -886,10 +899,18 @@ fn eval_xml_nodes(
                     "trim" => {
                         if let Some(inner) = inner_opt {
                             let evaluated = eval_xml_nodes(&inner, ctx, branches);
-                            let prefix = extract_attr_simple(&attrs_str, "prefix").unwrap_or_default();
-                            let suffix = extract_attr_simple(&attrs_str, "suffix").unwrap_or_default();
-                            let po = extract_attr_simple(&attrs_str, "prefixOverrides").unwrap_or_default();
-                            let so = extract_attr_simple(&attrs_str, "suffixOverrides").unwrap_or_default();
+                            let prefix = decode_xml_entities(
+                                &extract_attr_simple(&attrs_str, "prefix").unwrap_or_default(),
+                            );
+                            let suffix = decode_xml_entities(
+                                &extract_attr_simple(&attrs_str, "suffix").unwrap_or_default(),
+                            );
+                            let po = decode_xml_entities(
+                                &extract_attr_simple(&attrs_str, "prefixOverrides").unwrap_or_default(),
+                            );
+                            let so = decode_xml_entities(
+                                &extract_attr_simple(&attrs_str, "suffixOverrides").unwrap_or_default(),
+                            );
                             let po_list: Vec<&str> = po.split('|').filter(|s| !s.is_empty()).collect();
                             let so_list: Vec<&str> = so.split('|').filter(|s| !s.is_empty()).collect();
                             out.push_str(&apply_trim(&evaluated, &prefix, &suffix, &po_list, &so_list));
@@ -920,8 +941,11 @@ fn eval_xml_nodes(
             }
         }
         let ch = body[pos..].chars().next().unwrap();
-        out.push(ch);
+        text_buf.push(ch);
         pos += ch.len_utf8();
+    }
+    if !text_buf.is_empty() {
+        out.push_str(&decode_xml_entities(&text_buf));
     }
     out
 }
@@ -933,6 +957,13 @@ fn eval_choose(
 ) -> String {
     let mut pos = 0usize;
     while pos < inner.len() {
+        if inner[pos..].starts_with("<!--") {
+            if let Some(end) = inner[pos + 4..].find("-->") {
+                pos += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
         if inner.as_bytes()[pos] == b'<' && !inner[pos..].starts_with("</") {
             if let Some((tag, attrs, body_opt, next)) = read_xml_element(inner, pos) {
                 if tag == "when"
@@ -953,7 +984,7 @@ fn eval_choose(
                 continue;
             }
         }
-        pos += 1;
+        pos += inner[pos..].chars().next().map_or(1, char::len_utf8);
     }
     String::new()
 }
@@ -967,9 +998,9 @@ fn eval_foreach(
     let coll_expr = extract_attr_simple(attrs, "collection").unwrap_or_default();
     let item_var = extract_attr_simple(attrs, "item").unwrap_or_else(|| "item".into());
     let index_var = extract_attr_simple(attrs, "index").unwrap_or_else(|| "index".into());
-    let open = extract_attr_simple(attrs, "open").unwrap_or_default();
-    let close = extract_attr_simple(attrs, "close").unwrap_or_default();
-    let sep = extract_attr_simple(attrs, "separator").unwrap_or_default();
+    let open = decode_xml_entities(&extract_attr_simple(attrs, "open").unwrap_or_default());
+    let close = decode_xml_entities(&extract_attr_simple(attrs, "close").unwrap_or_default());
+    let sep = decode_xml_entities(&extract_attr_simple(attrs, "separator").unwrap_or_default());
 
     let coll_val = eval_ognl(&coll_expr, &Value::Object(ctx.clone()));
     let items: Vec<(String, Value)> = match coll_val {
@@ -1036,14 +1067,22 @@ fn apply_trim(
     }
     for po in prefix_overrides {
         let p = po.trim_start();
-        if s.to_ascii_lowercase().starts_with(&p.to_ascii_lowercase()) {
+        if !p.is_empty()
+            && s.len() >= p.len()
+            && s.is_char_boundary(p.len())
+            && s[..p.len()].eq_ignore_ascii_case(p)
+        {
             s = s[p.len()..].trim_start().to_owned();
             break;
         }
     }
     for so in suffix_overrides {
         let suf = so.trim_end();
-        if s.to_ascii_lowercase().ends_with(&suf.to_ascii_lowercase()) {
+        if !suf.is_empty()
+            && s.len() >= suf.len()
+            && s.is_char_boundary(s.len() - suf.len())
+            && s[s.len() - suf.len()..].eq_ignore_ascii_case(suf)
+        {
             let cut = s.len() - suf.len();
             s = s[..cut].trim_end().to_owned();
             break;
@@ -1254,11 +1293,43 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while pos < s.len() {
+        let rest = &s[pos..];
+        if rest.starts_with('&')
+            && let Some(semi) = rest[1..].find(';')
+            && semi <= 12
+        {
+            let body = &rest[1..1 + semi];
+            let decoded = match body {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if body.starts_with("#x") || body.starts_with("#X") => {
+                    u32::from_str_radix(&body[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if body.starts_with('#') => body[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                pos += semi + 2;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
 }
 
 fn read_xml_element(text: &str, start: usize) -> Option<(String, String, Option<String>, usize)> {
@@ -1301,29 +1372,46 @@ fn read_xml_element(text: &str, start: usize) -> Option<(String, String, Option<
     let mut depth = 1i32;
     let mut cur = open_end;
     while cur < text.len() {
-        if text[cur..].starts_with(&close_pat) {
-            depth -= 1;
-            if depth == 0 {
-                let inner = text[open_end..cur].to_owned();
-                return Some((tag, attrs, Some(inner), cur + close_pat.len()));
-            }
-            cur += close_pat.len();
-            continue;
-        }
-        if text[cur..].starts_with(&open_pat) {
-            let after = cur + open_pat.len();
-            if after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>') {
-                // Only increment depth if not self-closing
-                if let Some(gt) = text[after..].find('>') {
-                    if !text[after..after + gt].trim_end().ends_with('/') {
-                        depth += 1;
-                    }
-                    cur = after + gt + 1;
+        if bytes[cur] == b'<' {
+            let rest = &text[cur..];
+            if rest.starts_with("<!--") {
+                if let Some(end) = rest[4..].find("-->") {
+                    cur += 4 + end + 3;
                     continue;
+                }
+                break;
+            }
+            if rest.starts_with("<![CDATA[") {
+                if let Some(end) = rest[9..].find("]]>") {
+                    cur += 9 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if rest.starts_with(&close_pat) {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = text[open_end..cur].to_owned();
+                    return Some((tag, attrs, Some(inner), cur + close_pat.len()));
+                }
+                cur += close_pat.len();
+                continue;
+            }
+            if rest.starts_with(&open_pat) {
+                let after = cur + open_pat.len();
+                if after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>') {
+                    // Only increment depth if not self-closing
+                    if let Some(gt) = text[after..].find('>') {
+                        if !text[after..after + gt].trim_end().ends_with('/') {
+                            depth += 1;
+                        }
+                        cur = after + gt + 1;
+                        continue;
+                    }
                 }
             }
         }
-        cur += 1;
+        cur += text[cur..].chars().next().map_or(1, char::len_utf8);
     }
     Some((tag, attrs, Some(text[open_end..].to_owned()), text.len()))
 }
@@ -2072,5 +2160,72 @@ mod tests {
         assert!(matches!(analyze_ognl_bound_identifiers("status == 'unclosed"), OgnlBindingAnalysis::Unsafe(_)));
         assert!(matches!(analyze_ognl_bound_identifiers("(status != null"), OgnlBindingAnalysis::Unsafe(_)));
         assert!(matches!(analyze_ognl_bound_identifiers("@BrokenStatic"), OgnlBindingAnalysis::Unsafe(_)));
+    }
+
+    #[test]
+    fn unescapes_xml_entities_in_rendered_sql_and_preserves_cdata() {
+        let xml = r#"
+        SELECT * FROM t_hwt_bill
+        <where>
+            <if test="minTime != null">
+                AND D_HANDLE_TIME &gt;= NOW() - INTERVAL 5 MINUTE
+                AND I_COUNT &lt;= 100
+                AND S_FLAG &lt;&gt; &apos;N&apos;
+                AND S_TAG = &quot;A&amp;B&quot;
+                AND S_RAW = &amp;gt;
+                AND I_SCORE &#62;= &#x30;
+            </if>
+            <![CDATA[ AND S_NOTE <> '&gt;' ]]>
+        </where>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({ "minTime": "2026-01-01" }), None, &[]);
+        assert!(
+            res.executable_sql.contains("D_HANDLE_TIME >= NOW() - INTERVAL 5 MINUTE"),
+            "executable_sql: {}",
+            res.executable_sql
+        );
+        assert!(res.parameterized_sql.contains("D_HANDLE_TIME >= NOW()"));
+        assert!(res.executable_sql.contains("I_COUNT <= 100"));
+        assert!(res.executable_sql.contains("S_FLAG <> 'N'"));
+        assert!(res.executable_sql.contains("S_TAG = \"A&B\""));
+        // Single-pass decoding: &amp;gt; becomes &gt;, not >
+        assert!(res.executable_sql.contains("S_RAW = &gt;"));
+        assert!(res.executable_sql.contains("I_SCORE >= 0"));
+        // CDATA content stays literal without entity unescaping
+        assert!(res.executable_sql.contains("AND S_NOTE <> '&gt;'"));
+    }
+
+    #[test]
+    fn handles_chinese_utf8_in_dynamic_xml_without_char_boundary_panic() {
+        let xml = r#"
+        SELECT x.I_ID as id, -- 按「工单类型」统计
+               x.S_TITLE as title
+        FROM t_hwt_bill x
+        <where>
+            <if test="status != null">
+                -- 「按省份」筛选有效工单
+                AND x.S_STATUS = #{status}
+                AND x.D_CREATE_TIME &gt;= #{since}
+            </if>
+            <choose>
+                <!-- 中文注释「分支选择」 -->
+                <when test="mode == 'urgent'">
+                    AND x.S_LEVEL = '紧急「加急」'
+                </when>
+                <otherwise>
+                    AND x.S_LEVEL != '已归档'
+                </otherwise>
+            </choose>
+        </where>
+        "#;
+        let res = evaluate_dynamic_sql(
+            xml,
+            &json!({ "status": "处理中", "since": "2026-12-01", "mode": "urgent" }),
+            None,
+            &[],
+        );
+        assert!(res.executable_sql.contains("x.S_STATUS = '处理中'"));
+        assert!(res.executable_sql.contains("x.D_CREATE_TIME >= '2026-12-01'"));
+        assert!(res.executable_sql.contains("x.S_LEVEL = '紧急「加急」'"));
     }
 }

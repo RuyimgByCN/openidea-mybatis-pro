@@ -16,6 +16,29 @@ use crate::runtime::{
 use openidea_plugin::{Error, Invocation, Project, host};
 use serde_json::{Value, json};
 
+fn extract_sql_table_names(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let tokens: Vec<&str> = sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '`'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for pair in tokens.windows(2) {
+        let kw = pair[0];
+        if kw.eq_ignore_ascii_case("FROM")
+            || kw.eq_ignore_ascii_case("JOIN")
+            || kw.eq_ignore_ascii_case("INTO")
+            || kw.eq_ignore_ascii_case("UPDATE")
+        {
+            let raw = pair[1].trim_matches('`');
+            let table = raw.rsplit('.').next().unwrap_or(raw).trim_matches('`');
+            if !table.is_empty() {
+                out.push(table.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
 fn resolve_mcp_project(root: &str, ctx: &Invocation) -> Option<Project> {
     if let Some(p) = ctx.project() {
         return Some(p);
@@ -60,9 +83,10 @@ pub fn handle_mcp_call(
         "get_mybatis_context" => {
             let mapper_filter = args["mapper"].as_str().map(|s| s.to_ascii_lowercase());
             let table_filter = args["table"].as_str().map(|s| s.to_ascii_lowercase());
+            let entity_filter = args["entity"].as_str().map(|s| s.to_ascii_lowercase());
             let include_stmts = args["includeStatements"].as_bool().unwrap_or(true);
 
-            let mappers: Vec<Value> = model
+            let matched_mappers: Vec<_> = model
                 .all_mappers()
                 .into_iter()
                 .filter(|m| {
@@ -71,6 +95,102 @@ pub fn handle_mcp_call(
                             || m.path.to_ascii_lowercase().contains(f)
                     })
                 })
+                .collect();
+
+            let matched_xmls: Vec<_> = model
+                .all_xmls()
+                .into_iter()
+                .filter(|x| {
+                    mapper_filter.as_ref().is_none_or(|f| {
+                        x.namespace.to_ascii_lowercase().contains(f)
+                            || x.path.to_ascii_lowercase().contains(f)
+                    })
+                })
+                .collect();
+
+            let mut related_entity_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut related_table_keys: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            if mapper_filter.is_some() {
+                for m in &matched_mappers {
+                    if let Some(et) = &m.entity_type {
+                        related_entity_keys.insert(et.to_ascii_lowercase());
+                        related_entity_keys
+                            .insert(crate::text_util::simple_name(et).to_ascii_lowercase());
+                    }
+                    for mm in &m.methods {
+                        if !mm.unwrapped_return_type.is_empty() {
+                            related_entity_keys
+                                .insert(mm.unwrapped_return_type.to_ascii_lowercase());
+                            related_entity_keys.insert(
+                                crate::text_util::simple_name(&mm.unwrapped_return_type)
+                                    .to_ascii_lowercase(),
+                            );
+                        }
+                    }
+                }
+                for x in &matched_xmls {
+                    for rm in &x.result_maps {
+                        if !rm.type_name.is_empty() {
+                            related_entity_keys.insert(rm.type_name.to_ascii_lowercase());
+                            related_entity_keys.insert(
+                                crate::text_util::simple_name(&rm.type_name).to_ascii_lowercase(),
+                            );
+                        }
+                    }
+                    for st in &x.statements {
+                        if let Some(rt) = &st.result_type {
+                            related_entity_keys.insert(rt.to_ascii_lowercase());
+                            related_entity_keys
+                                .insert(crate::text_util::simple_name(rt).to_ascii_lowercase());
+                        }
+                        if let Some(pt) = &st.parameter_type {
+                            related_entity_keys.insert(pt.to_ascii_lowercase());
+                            related_entity_keys
+                                .insert(crate::text_util::simple_name(pt).to_ascii_lowercase());
+                        }
+                        for tbl in extract_sql_table_names(&st.raw_body) {
+                            related_table_keys.insert(tbl);
+                        }
+                    }
+                }
+            }
+
+            let matched_entities: Vec<_> = model
+                .all_entities()
+                .into_iter()
+                .filter(|e| {
+                    let fqn_l = e.fqn.to_ascii_lowercase();
+                    let simple_l = e.simple_name.to_ascii_lowercase();
+                    let tbl_l = e.table_name.to_ascii_lowercase();
+                    let path_l = e.path.to_ascii_lowercase();
+
+                    if let Some(ef) = &entity_filter {
+                        return fqn_l.contains(ef) || simple_l.contains(ef) || path_l.contains(ef);
+                    }
+                    if let Some(tf) = &table_filter {
+                        return tbl_l.contains(tf) || fqn_l.contains(tf);
+                    }
+                    if let Some(mf) = &mapper_filter {
+                        return related_entity_keys.contains(&fqn_l)
+                            || related_entity_keys.contains(&simple_l)
+                            || related_table_keys.contains(&tbl_l)
+                            || fqn_l.contains(mf)
+                            || tbl_l.contains(mf);
+                    }
+                    true
+                })
+                .collect();
+
+            if mapper_filter.is_some() {
+                for e in &matched_entities {
+                    related_table_keys.insert(e.table_name.to_ascii_lowercase());
+                }
+            }
+
+            let mappers: Vec<Value> = matched_mappers
+                .into_iter()
                 .map(|m| {
                     json!({
                         "fqn": m.fqn,
@@ -90,15 +210,8 @@ pub fn handle_mcp_call(
                 })
                 .collect();
 
-            let xmls: Vec<Value> = model
-                .all_xmls()
+            let xmls: Vec<Value> = matched_xmls
                 .into_iter()
-                .filter(|x| {
-                    mapper_filter.as_ref().is_none_or(|f| {
-                        x.namespace.to_ascii_lowercase().contains(f)
-                            || x.path.to_ascii_lowercase().contains(f)
-                    })
-                })
                 .map(|x| {
                     json!({
                         "namespace": x.namespace,
@@ -128,15 +241,24 @@ pub fn handle_mcp_call(
                 .all_tables()
                 .into_iter()
                 .filter(|t| {
-                    table_filter
-                        .as_ref()
-                        .is_none_or(|f| t.name.to_ascii_lowercase().contains(f))
+                    let name_l = t.name.to_ascii_lowercase();
+                    if let Some(tf) = &table_filter {
+                        return name_l.contains(tf);
+                    }
+                    if let Some(mf) = &mapper_filter {
+                        return related_table_keys.contains(&name_l) || name_l.contains(mf);
+                    }
+                    if entity_filter.is_some() {
+                        return matched_entities
+                            .iter()
+                            .any(|e| e.table_name.eq_ignore_ascii_case(&t.name));
+                    }
+                    true
                 })
                 .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
                 .collect();
 
-            let entities: Vec<Value> = model
-                .all_entities()
+            let entities: Vec<Value> = matched_entities
                 .into_iter()
                 .map(|e| {
                     json!({

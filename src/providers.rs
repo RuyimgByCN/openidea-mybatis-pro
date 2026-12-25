@@ -2850,16 +2850,33 @@ fn raw_where_to_tag_quickfix(
     let mut pos = 0usize;
     let mut in_where = 0usize;
     while pos < bytes.len() {
-        if body[pos..].starts_with("<where") {
-            in_where += 1;
-        } else if body[pos..].starts_with("</where>") {
-            in_where = in_where.saturating_sub(1);
+        if bytes[pos] == b'<' {
+            let rest = &body[pos..];
+            if rest.starts_with("<!--") {
+                if let Some(end) = rest[4..].find("-->") {
+                    pos += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if rest.starts_with("<![CDATA[") {
+                if let Some(end) = rest[9..].find("]]>") {
+                    pos += 9 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if rest.starts_with("<where") {
+                in_where += 1;
+            } else if rest.starts_with("</where>") {
+                in_where = in_where.saturating_sub(1);
+            }
         } else if in_where == 0
-            && body.get(pos..pos + 5).is_some_and(|s| s.eq_ignore_ascii_case("WHERE"))
+            && bytes.get(pos..pos + 5).is_some_and(|s| s.eq_ignore_ascii_case(b"WHERE"))
         {
             let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
             let next_ok = bytes.get(pos + 5).is_none_or(|b| !b.is_ascii_alphanumeric());
-            if prev_ok && next_ok {
+            if prev_ok && next_ok && body.is_char_boundary(pos) && body.is_char_boundary(pos + 5) {
                 let after = body[pos + 5..].trim_start();
                 let up_after = after.to_ascii_uppercase();
                 let bad = after.starts_with("<if")
@@ -2887,7 +2904,7 @@ fn raw_where_to_tag_quickfix(
                 }
             }
         }
-        pos += 1;
+        pos += body[pos..].chars().next().map_or(1, char::len_utf8);
     }
     None
 }

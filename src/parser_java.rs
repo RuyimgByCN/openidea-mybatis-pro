@@ -314,33 +314,77 @@ fn extract_preceding_doc(text: &str, decl_start: usize) -> String {
 }
 
 fn is_mybatis_mapper(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
-    if decl.annotations.contains("@Mapper")
-        || decl.annotations.contains("@Repository")
-        || imports.iter().any(|i| {
-            i.contains("org.apache.ibatis")
-                || i.contains("com.baomidou.mybatisplus")
-                || i.contains("com.mybatisflex")
-                || i.contains("tk.mybatis")
-        })
-    {
-        return true;
-    }
-    if decl.extends_clause.contains("BaseMapper")
+    let has_explicit_mapper_ann = has_annotation_token(&decl.annotations, "@Mapper");
+    let extends_base_mapper = decl.extends_clause.contains("BaseMapper")
         || decl.extends_clause.contains("MPJBaseMapper")
-        || decl.extends_clause.contains("Mapper<")
-    {
-        return true;
-    }
+        || decl.extends_clause.contains("Mapper<");
     let body = slice_inclusive(text, decl.body_start, decl.body_end);
-    if body.contains("@Select")
+    let has_sql_ann = body.contains("@Select")
         || body.contains("@Insert")
         || body.contains("@Update")
-        || body.contains("@Delete")
-        || body.contains("@Param")
-    {
+        || body.contains("@Delete");
+
+    if has_explicit_mapper_ann || extends_base_mapper || has_sql_ann {
         return true;
     }
+
+    // Explicitly exclude Feign clients and MyBatis-Plus/Spring Service interfaces,
+    // which often import `com.baomidou.mybatisplus.*` (`IService`, `IPage`, `Page`, etc.).
+    let is_feign = has_annotation_token(&decl.annotations, "@FeignClient")
+        || decl.name.ends_with("FeignClient")
+        || decl.name.ends_with("Feign")
+        || imports.iter().any(|i| {
+            i.starts_with("org.springframework.cloud.openfeign.")
+                || i.starts_with("feign.")
+        });
+    if is_feign {
+        return false;
+    }
+
+    let is_service = decl.name.ends_with("Service")
+        || decl.extends_clause.contains("IService<")
+        || decl.extends_clause.contains("MPJBaseService<")
+        || decl.extends_clause.contains("MPJDeepService<")
+        || has_annotation_token(&decl.annotations, "@Service");
+    if is_service {
+        return false;
+    }
+
+    if has_annotation_token(&decl.annotations, "@Repository") {
+        return true;
+    }
+
+    // Only treat mapper-specific imports as mapper signals (avoiding pagination/service/model imports).
+    if imports.iter().any(|i| {
+        i.starts_with("org.apache.ibatis.annotations.")
+            || i.starts_with("com.baomidou.mybatisplus.core.mapper.")
+            || i.starts_with("com.github.yulichang.base.MPJBaseMapper")
+            || i.starts_with("com.mybatisflex.core.BaseMapper")
+            || i.starts_with("tk.mybatis.mapper.common.")
+    }) {
+        return true;
+    }
+
+    if body.contains("@Param") {
+        return true;
+    }
+
     decl.name.ends_with("Mapper") || decl.name.ends_with("Dao")
+}
+
+fn has_annotation_token(annotations: &str, ann: &str) -> bool {
+    let bytes = annotations.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = annotations[start..].find(ann) {
+        let pos = start + rel;
+        let end = pos + ann.len();
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 fn is_entity_candidate(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
@@ -702,6 +746,16 @@ fn split_annotations_and_return_type(header: &str) -> (String, String) {
             i += 1;
             continue;
         }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line(header, i);
+            last_ann_end = i;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(header, i);
+            last_ann_end = i;
+            continue;
+        }
         if bytes[i] == b'@' {
             i += 1;
             while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'.') {
@@ -720,9 +774,16 @@ fn split_annotations_and_return_type(header: &str) -> (String, String) {
     }
     let ann = header[..last_ann_end].trim().to_owned();
     let mut ret = header[last_ann_end..].trim().to_owned();
-    for modifier in ["public ", "default ", "abstract ", "static "] {
-        if let Some(stripped) = ret.strip_prefix(modifier) {
-            ret = stripped.trim().to_owned();
+    loop {
+        let mut stripped_any = false;
+        for modifier in ["public ", "default ", "abstract ", "static "] {
+            if let Some(stripped) = ret.strip_prefix(modifier) {
+                ret = stripped.trim().to_owned();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
         }
     }
     (ann, ret)
@@ -995,6 +1056,8 @@ fn parse_java_entity_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec
     let mut fields = Vec::new();
     let body = slice_inclusive(text, decl.body_start, decl.body_end);
     let mut depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut seen_eq_at_top = false;
     let mut stmt_start = 1usize;
     let bytes = body.as_bytes();
     let mut i = 1usize;
@@ -1012,30 +1075,39 @@ fn parse_java_entity_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec
             i = skip_block_comment(body, i);
             continue;
         }
-        if bytes[i] == b'{' {
+        if bytes[i] == b'(' && depth == 0 {
+            paren_depth += 1;
+        } else if bytes[i] == b')' && depth == 0 {
+            paren_depth = (paren_depth - 1).max(0);
+        } else if bytes[i] == b'=' && depth == 0 && paren_depth == 0 {
+            seen_eq_at_top = true;
+        } else if bytes[i] == b'{' {
             depth += 1;
         } else if bytes[i] == b'}' {
             depth -= 1;
             if depth <= 0 {
                 depth = 0;
-                stmt_start = i + 1;
+                // Only advance past method/initializer blocks; keep statements intact when
+                // `{...}` is inside annotation args (e.g. `@SuppressWarnings({"a"})`) or
+                // a field initializer (e.g. `private String[] arr = {"a", "b"};`).
+                if paren_depth == 0 && !seen_eq_at_top {
+                    stmt_start = i + 1;
+                }
             }
-        } else if bytes[i] == b';' && depth == 0 {
+        } else if bytes[i] == b';' && depth == 0 && paren_depth == 0 {
             let stmt = &body[stmt_start..i];
-            if !stmt.contains('(') || stmt.contains('=') || stmt.contains('@') {
-                // Skip method signatures without `=` before `(`
-                if !looks_like_method_decl(stmt) {
-                    if let Some(field) = parse_single_java_field(
-                        stmt,
-                        decl.body_start + stmt_start,
-                        text,
-                        idx,
-                    ) {
-                        fields.push(field);
-                    }
+            if !looks_like_method_decl(stmt) {
+                if let Some(field) = parse_single_java_field(
+                    stmt,
+                    decl.body_start + stmt_start,
+                    text,
+                    idx,
+                ) {
+                    fields.push(field);
                 }
             }
             stmt_start = i + 1;
+            seen_eq_at_top = false;
         }
         i += 1;
     }
@@ -1044,8 +1116,67 @@ fn parse_java_entity_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec
 
 fn looks_like_method_decl(stmt: &str) -> bool {
     let (_, clean) = split_annotations_and_return_type(stmt.trim());
-    let lhs = clean.split('=').next().unwrap_or(&clean);
+    // Strip any inline comments or annotations after modifiers before inspecting LHS of `=`
+    let stripped = strip_comments_and_inline_annotations(&clean);
+    let lhs = stripped.split('=').next().unwrap_or(&stripped);
     lhs.contains('(')
+}
+
+fn strip_comments_and_inline_annotations(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let end = skip_quoted(s, i);
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line(s, i);
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(s, i);
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'@' {
+            i += 1;
+            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'.') {
+                i += 1;
+            }
+            let after = skip_ws(s, i);
+            if after < bytes.len() && bytes[after] == b'(' {
+                if let Some(close) = find_matching_paren(s, after, bytes.len()) {
+                    i = close + 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_last_javadoc_in_slice(slice: &str) -> String {
+    let Some(end_idx) = slice.rfind("*/") else {
+        return String::new();
+    };
+    let Some(start_idx) = slice[..end_idx].rfind("/**") else {
+        return String::new();
+    };
+    let raw = &slice[start_idx + 3..end_idx];
+    raw.lines()
+        .map(|l| l.trim().trim_start_matches('*').trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn parse_single_java_field(
@@ -1055,14 +1186,13 @@ fn parse_single_java_field(
     idx: &LineIndex,
 ) -> Option<EntityField> {
     let trimmed = stmt.trim();
-    if trimmed.is_empty() || trimmed.contains("serialVersionUID") {
+    if trimmed.is_empty() {
         return None;
     }
     let trim_lead = stmt.len() - stmt.trim_start().len();
     let abs_start = abs_stmt_start + trim_lead;
-    let doc_comment = extract_preceding_doc(full_text, abs_start);
 
-    // Separate annotations from declaration
+    // Separate leading comments and annotations from declaration
     let mut ann_end = 0usize;
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
@@ -1099,16 +1229,58 @@ fn parse_single_java_field(
     }
 
     let annotations = &trimmed[..ann_end];
+    let doc_comment = {
+        let inline_doc = extract_last_javadoc_in_slice(annotations);
+        if inline_doc.is_empty() {
+            extract_preceding_doc(full_text, abs_start)
+        } else {
+            inline_doc
+        }
+    };
+
     let decl_part = trimmed[ann_end..].trim();
-    if decl_part.contains(" static ") || decl_part.starts_with("static ") {
+    if decl_part.is_empty() {
         return None;
     }
-    let lhs = decl_part.split('=').next()?.trim();
-    let (name, rel_n_start, rel_n_end) = trailing_ident(lhs)?;
-    let mut type_part = lhs[..rel_n_start].trim();
-    for m in ["private ", "protected ", "public ", "final ", "transient ", "volatile "] {
-        if let Some(s) = type_part.strip_prefix(m) {
-            type_part = s.trim();
+    let raw_lhs = decl_part.split('=').next()?.trim();
+    let lhs_clean = strip_comments_and_inline_annotations(raw_lhs);
+    let lhs_trimmed = lhs_clean.trim();
+    if lhs_trimmed
+        .split_whitespace()
+        .any(|tok| tok == "static" || tok == "return" || tok == "throw")
+    {
+        return None;
+    }
+
+    let (name, rel_n_start, rel_n_end) = trailing_ident(raw_lhs)?;
+    if name == "serialVersionUID" {
+        return None;
+    }
+
+    // Compute Java type by stripping modifiers in any order from the cleaned LHS prefix before the field name.
+    let mut type_part = lhs_trimmed
+        .strip_suffix(name.as_str())
+        .unwrap_or(lhs_trimmed)
+        .trim();
+    loop {
+        let mut stripped_any = false;
+        for m in [
+            "private",
+            "protected",
+            "public",
+            "final",
+            "transient",
+            "volatile",
+        ] {
+            if let Some(rest) = type_part.strip_prefix(m)
+                && rest.starts_with(char::is_whitespace)
+            {
+                type_part = rest.trim();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
         }
     }
     if type_part.is_empty() {
@@ -1118,27 +1290,34 @@ fn parse_single_java_field(
     let decl_abs = abs_start + (trimmed.len() - trimmed[ann_end..].trim_start().len());
     let name_range = idx.range(full_text, decl_abs + rel_n_start, decl_abs + rel_n_end);
 
-    let is_pk = annotations.contains("@TableId") || annotations.contains("@Id");
-    let pk_type = extract_annotation_attr(annotations, "@TableId", "type");
-    let explicit_col = extract_annotation_attr(annotations, "@TableField", "value")
-        .or_else(|| extract_annotation_attr(annotations, "@TableId", "value"))
-        .or_else(|| extract_annotation_attr(annotations, "@Column", "name"));
-    let exist = !annotations.contains("@Transient")
-        && !annotations.contains("exist = false")
-        && !annotations.contains("exist=false");
+    // Collect annotations from both leading block and any inline annotations on the declaration line.
+    let full_ann_scope = if raw_lhs.contains('@') {
+        format!("{annotations}\n{raw_lhs}")
+    } else {
+        annotations.to_owned()
+    };
+    let is_pk = has_annotation_token(&full_ann_scope, "@TableId")
+        || has_annotation_token(&full_ann_scope, "@Id");
+    let pk_type = extract_annotation_attr(&full_ann_scope, "@TableId", "type");
+    let explicit_col = extract_annotation_attr(&full_ann_scope, "@TableField", "value")
+        .or_else(|| extract_annotation_attr(&full_ann_scope, "@TableId", "value"))
+        .or_else(|| extract_annotation_attr(&full_ann_scope, "@Column", "name"));
+    let exist = !has_annotation_token(&full_ann_scope, "@Transient")
+        && !full_ann_scope.contains("exist = false")
+        && !full_ann_scope.contains("exist=false");
     let nullable = !is_pk
-        && !annotations.contains("@NotNull")
-        && !annotations.contains("@NotBlank")
-        && !annotations.contains("nullable = false");
+        && !has_annotation_token(&full_ann_scope, "@NotNull")
+        && !has_annotation_token(&full_ann_scope, "@NotBlank")
+        && !full_ann_scope.contains("nullable = false");
 
     let column_name = explicit_col
         .clone()
         .unwrap_or_else(|| camel_to_snake(&name));
     let comment = if doc_comment.trim().is_empty() {
-        extract_annotation_attr(annotations, "@Schema", "description")
-            .or_else(|| extract_annotation_attr(annotations, "@Schema", "title"))
-            .or_else(|| extract_annotation_attr(annotations, "@ApiModelProperty", "value"))
-            .or_else(|| extract_annotation_attr(annotations, "@ApiModelProperty", "notes"))
+        extract_annotation_attr(&full_ann_scope, "@Schema", "description")
+            .or_else(|| extract_annotation_attr(&full_ann_scope, "@Schema", "title"))
+            .or_else(|| extract_annotation_attr(&full_ann_scope, "@ApiModelProperty", "value"))
+            .or_else(|| extract_annotation_attr(&full_ann_scope, "@ApiModelProperty", "notes"))
             .unwrap_or_default()
     } else {
         doc_comment
@@ -1396,18 +1575,37 @@ pub fn extract_mapper_scan_packages(text: &str) -> Vec<String> {
 }
 
 fn extract_annotation_attr(annotations: &str, ann_name: &str, attr_key: &str) -> Option<String> {
-    let pos = annotations.find(ann_name)?;
+    let bytes = annotations.as_bytes();
+    let mut search_from = 0usize;
+    let pos = loop {
+        let rel = annotations[search_from..].find(ann_name)?;
+        let candidate = search_from + rel;
+        let after_name = candidate + ann_name.len();
+        if after_name >= bytes.len() || !is_ident_byte(bytes[after_name]) {
+            break candidate;
+        }
+        search_from = after_name;
+    };
     let paren = skip_ws(annotations, pos + ann_name.len());
     if paren >= annotations.len() || annotations.as_bytes()[paren] != b'(' {
         return None;
     }
     let close = find_matching_paren(annotations, paren, annotations.len())?;
     let inner = &annotations[paren + 1..close];
-    if let Some(kpos) = inner.find(attr_key) {
-        let after_key = skip_ws(inner, kpos + attr_key.len());
-        if after_key < inner.len() && inner.as_bytes()[after_key] == b'=' {
-            return first_string_literal_with_span(&inner[after_key + 1..]).map(|x| x.0);
+    let inner_bytes = inner.as_bytes();
+    let mut ksearch = 0usize;
+    while let Some(rel) = inner[ksearch..].find(attr_key) {
+        let kpos = ksearch + rel;
+        let kend = kpos + attr_key.len();
+        let left_ok = kpos == 0 || !is_ident_byte(inner_bytes[kpos - 1]);
+        let right_ok = kend >= inner_bytes.len() || !is_ident_byte(inner_bytes[kend]);
+        if left_ok && right_ok {
+            let after_key = skip_ws(inner, kend);
+            if after_key < inner.len() && inner_bytes[after_key] == b'=' {
+                return first_string_literal_with_span(&inner[after_key + 1..]).map(|x| x.0);
+            }
         }
+        ksearch = kend;
     }
     if attr_key == "value" || attr_key == "name" {
         if !inner.contains('=') {
@@ -1662,6 +1860,14 @@ fn find_matching_paren(s: &str, open: usize, limit: usize) -> Option<usize> {
             i = skip_quoted(s, i);
             continue;
         }
+        if i + 1 < max && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line(s, i);
+            continue;
+        }
+        if i + 1 < max && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(s, i);
+            continue;
+        }
         if bytes[i] == b'(' {
             depth += 1;
         } else if bytes[i] == b')' {
@@ -1736,5 +1942,121 @@ interface OrderMapper {
         assert_eq!(mappers[0].methods.len(), 1);
         assert_eq!(mappers[0].methods[0].name, "findByOrderNo");
         assert_eq!(mappers[0].methods[0].params[0].name, "orderNo");
+    }
+
+    #[test]
+    fn parses_tablefield_po_fields_with_javadoc_comments_and_array_annotations() {
+        let po_src = r#"
+package com.cttnet.microservice.task.entity.po;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import lombok.Data;
+import java.util.Date;
+
+/**
+ * 全省工单管控记录日志表 date 2025/10/23 15:14
+ */
+@TableName(value = "t_hwt_bill_control_log")
+@Data
+public class BillControlLog extends BaseInfoModel {
+    private static final long serialVersionUID = 1L;
+
+    /**
+     * 主键ID
+     */
+    @TableId(value = "S_ID", type = IdType.ASSIGN_ID)
+    private String id;
+
+    /**
+     * 工单状态 (0-待处理, 1-已完成)
+     */
+    @TableField(value = "S_STATUS")
+    private Integer status;
+
+    // 单行注释在注解之前
+    @TableField(value = "S_BILL_NO")
+    private String billNo;
+
+    /**
+     * 扩展属性（含数组注解）
+     */
+    @JsonIgnoreProperties({"internal", "debug"})
+    @TableField(value = "S_EXTRA")
+    private String extra;
+
+    /**
+     * 备注 (无注解但Javadoc含括号)
+     */
+    private String remark;
+
+    private String[] tags = {"a", "b"};
+
+    public String getSummary() {
+        return this.billNo + ":" + this.status;
+    }
+}
+"#;
+        let (mappers, entities) = parse_jvm_source("/p/BillControlLog.java", po_src, "java");
+        assert!(mappers.is_empty());
+        assert_eq!(entities.len(), 1);
+        let e = &entities[0];
+        assert_eq!(e.table_name, "t_hwt_bill_control_log");
+        assert_eq!(e.fields.len(), 6, "parsed fields: {:?}", e.fields);
+        assert_eq!(e.fields[0].name, "id");
+        assert_eq!(e.fields[0].column_name, "S_ID");
+        assert!(e.fields[0].is_pk);
+        assert_eq!(e.fields[0].comment, "主键ID");
+        assert_eq!(e.fields[1].name, "status");
+        assert_eq!(e.fields[1].column_name, "S_STATUS");
+        assert_eq!(e.fields[1].comment, "工单状态 (0-待处理, 1-已完成)");
+        assert_eq!(e.fields[2].name, "billNo");
+        assert_eq!(e.fields[2].column_name, "S_BILL_NO");
+        assert_eq!(e.fields[3].name, "extra");
+        assert_eq!(e.fields[3].column_name, "S_EXTRA");
+        assert_eq!(e.fields[4].name, "remark");
+        assert_eq!(e.fields[5].name, "tags");
+    }
+
+    #[test]
+    fn excludes_feign_clients_and_mybatisplus_services_from_mappers() {
+        let feign_src = r#"
+package com.example.feign;
+import com.baomidou.mybatisplus.core.metadata.IPage;
+import org.springframework.cloud.openfeign.FeignClient;
+
+@FeignClient(name = "task-service")
+public interface TaskClient {
+    IPage<String> queryTasks(Integer page);
+}
+"#;
+        let service_src = r#"
+package com.example.service;
+import com.baomidou.mybatisplus.extension.service.IService;
+import com.example.entity.BillControlLog;
+
+public interface BillControlLogService extends IService<BillControlLog> {
+    BillControlLog getLatest();
+}
+"#;
+        let mpj_mapper_src = r#"
+package com.example.mapper;
+import com.github.yulichang.base.MPJBaseMapper;
+import com.example.entity.BillControlLog;
+
+public interface BillControlLogRepository extends MPJBaseMapper<BillControlLog> {
+}
+"#;
+        let (feign_mappers, _) = parse_jvm_source("/p/TaskClient.java", feign_src, "java");
+        assert!(feign_mappers.is_empty(), "FeignClient must not be treated as Mapper");
+
+        let (service_mappers, _) = parse_jvm_source("/p/BillControlLogService.java", service_src, "java");
+        assert!(service_mappers.is_empty(), "IService must not be treated as Mapper");
+
+        let (mpj_mappers, _) = parse_jvm_source("/p/BillControlLogRepository.java", mpj_mapper_src, "java");
+        assert_eq!(mpj_mappers.len(), 1, "MPJBaseMapper must still be recognized");
     }
 }
