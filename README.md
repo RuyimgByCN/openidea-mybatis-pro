@@ -1,6 +1,6 @@
 # MyBatisCodeHelperPro for OpenIDEA (`ruyimg.mybatis-pro`)
 
-Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.1`, `engines.openidea = "^1.26"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, SQL log restoration, optional Java 8 runtime SQL capture, MCP tools, and AI Skills.
+Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.2`, `engines.openidea = "^1.26"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, live Run Console SQL log restoration, MCP tools, and AI Skills.
 
 ## Features
 
@@ -22,7 +22,7 @@ Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.1`, `engines.ope
    - **SQL → ResultMap / Entity / Mapper** & **Multi-Table JOIN / JSON Aggregation Builder**.
    - **TestCase & Mock Data**: Pure-MyBatis (`SqlSessionFactoryBuilder`) or `@MybatisTest` unit tests + shared `mybatisTestConfiguration.xml` + realistic mock `INSERT` rows.
 6. **SQL Log → Executable SQL & Console Highlighting**
-   - Parses MyBatis / MyBatis-Plus / Druid / P6Spy logs (`Preparing:` + `Parameters:`) with `ignoredLogTables` filtering, highlights console output, and includes an optional pure-Java 8 loopback SQL capture agent (`agent-src/` -> `agent/openidea-mybatis-agent.jar`).
+   - Parses MyBatis / MyBatis-Plus / Druid / P6Spy logs (`Preparing:` + `Parameters:`) with `ignoredLogTables` filtering, highlights console output, and streams live Run/Debug SQL logs privately via OpenIDEA's `run.output` console event API (no loopback TCP listener or Java agent required).
 7. **Dynamic SQL Evaluator, MCP Tools & AI Skill**
    - Evaluates `<if>`, `<choose>`, `<where>`, `<set>`, `<trim>`, `<foreach>`, `<bind>`, `<include>`, indexed/nested expressions, XML entity unescaping, and OGNL against JSON parameters.
    - Exposes 6 MCP tools (`get_mybatis_context`, `validate_mybatis_mapper`, `run_mybatis_sql`, `generate_mybatis_code`, `convert_mybatis_log`, `execute_mybatis_sql`) plus `skills/mybatis-pro/SKILL.md` and Codex / Claude Code / Cursor skill export.
@@ -44,9 +44,7 @@ Project routing and `get_workspace_roots` are handled by **OpenIDEA's built-in I
 
 | Capability | Kind | Purpose |
 | :--- | :--- | :--- |
-| `java.agent` | Optional (High risk) | Attaches the optional open-source pure-Java 8 agent built from `agent-src/` (`agent/openidea-mybatis-agent.jar`) to capture runtime MyBatis SQL logs over loopback without altering project logging configuration. |
 | `project.write` | Optional (High risk) | Writes generated Entity, Mapper, XML, Service, Controller, TestCase, DDL, or exported AI Skill files only when explicitly triggered by the user. |
-| `net:127.0.0.1`, `net:localhost` | Optional | Connects strictly to the local loopback HTTP server started by the optional SQL capture agent on ports `47491-47498`. No external network traffic is sent. |
 | `database.sources` | Optional | Syncs detected `spring.datasource.*` settings into OpenIDEA's Database tool window on user demand. |
 | `database.schema` | Optional | Discovers connected data sources, schemas, and table/column/foreign-key metadata for completion, inspections, and code generation. |
 | `database.query` | Optional (High risk) | Executes evaluated dynamic MyBatis SQL or restored log SQL against an already connected project data source when explicitly triggered by the user. |
@@ -59,7 +57,6 @@ Project routing and `get_workspace_roots` are handled by **OpenIDEA's built-in I
 ## Build & Verify
 
 ```bash
-bash agent-src/build.sh
 cd web-src && pnpm install && pnpm test && pnpm build && cd ..
 cargo test --lib
 cargo build --release --target wasm32-wasip2

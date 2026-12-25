@@ -118,13 +118,6 @@
       "default": true,
       "group": "SQL Log & Runtime"
     },
-    "agentPortRange": {
-      "type": "string",
-      "title": "Runtime SQL capture agent port range",
-      "description": "Loopback TCP port range scanned for the optional OpenIDEA MyBatis SQL capture agent.",
-      "default": "47491-47498",
-      "group": "SQL Log & Runtime"
-    },
     "ignoredLogTables": {
       "type": "string",
       "title": "Ignored SQL log tables",

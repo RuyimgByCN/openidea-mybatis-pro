@@ -52,9 +52,9 @@ use crate::providers::{
     search_statements,
 };
 use crate::runtime::{
-    build_explain_sql, clear_agent_sql_logs, execute_database_sql, inspect_database_table,
+    build_explain_sql, execute_database_sql, inspect_database_table,
     list_connected_sources, list_database_schemas, list_database_tables, open_database_console,
-    open_database_table_data, poll_agent_sql_logs, resolve_semantic_type_summary,
+    open_database_table_data, resolve_semantic_type_summary,
     sync_connected_database_schemas, sync_datasource_to_openidea,
 };
 use crate::text_util::{ident_word_at, path_within_root, position_contains, snake_to_camel};
@@ -1315,17 +1315,30 @@ impl MyBatisPlugin {
             }
 
             "pollAgentLogs" => {
-                let range = host::setting_string("agentPortRange")
-                    .unwrap_or_else(|| "47491-47498".into());
-                let entries = poll_agent_sql_logs(&range);
+                // Legacy RPC kept as a compatibility alias for IDE-private `run.output` live SQL capture.
+                let entries: Vec<Value> = self
+                    .live_console_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| {
+                        json!({
+                            "id": idx + 1,
+                            "preparing": e.preparing,
+                            "parameters": e.raw_parameters,
+                            "executableSql": e.executable_sql,
+                            "totalRows": e.total_rows,
+                        })
+                    })
+                    .collect();
                 Ok(json!({ "entries": entries }))
             }
 
             "clearAgentLogs" => {
-                let range = host::setting_string("agentPortRange")
-                    .unwrap_or_else(|| "47491-47498".into());
-                let cleared = clear_agent_sql_logs(&range);
-                Ok(json!({ "clearedPorts": cleared }))
+                let had = usize::from(!self.live_console_entries.is_empty());
+                self.live_console_entries.clear();
+                self.live_console_runs.clear();
+                self.update_status_bar(&root);
+                Ok(json!({ "clearedPorts": had }))
             }
 
             "evaluateDynamicSql" => {
@@ -5232,8 +5245,6 @@ mod tests {
             assert_eq!(h3.as_deref(), Some("ora.internal"));
             assert_eq!(p3, Some(1521));
             assert_eq!(db3.as_deref(), Some("orclpdb1"));
-
-            assert_eq!(crate::runtime::parse_port_range("1024-65535"), (1024, 1039));
         }
 
         // 4. sql_to_mybatis does not panic when FROM appears before SELECT.
@@ -7905,5 +7916,56 @@ public interface BillControlLogService extends IService<BillControlLog> {}
             actions.iter().any(|a| a.title.contains("<where>")),
             "expected raw WHERE quickfix on Chinese SQL without panic: {actions:?}"
         );
+    }
+
+    #[test]
+    fn no_unauthenticated_loopback_agent_and_live_logs_stay_on_private_run_output() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(
+            !manifest.contains("[[contributes.javaAgents]]"),
+            "plugin must not declare unauthenticated loopback javaAgents"
+        );
+        assert!(
+            !manifest.contains("\"net:127.0.0.1\"") && !manifest.contains("\"net:localhost\""),
+            "plugin must not request loopback HTTP capabilities"
+        );
+
+        let mock = MockHost::install().with_capabilities(&["project.read", "run.output", "events"]);
+        mock.on_fetch(|req| panic!("unexpected outbound HTTP request to {}", req.url));
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "run-output".into(),
+                data: serde_json::json!({
+                    "runId": "run-1",
+                    "configId": "app",
+                    "stream": "stdout",
+                    "text": "==>  Preparing: SELECT id FROM sys_user WHERE status = ?\n==> Parameters: ACTIVE(String)\n<==      Total: 1\n"
+                })
+                .to_string(),
+            }],
+            &inv,
+        );
+
+        let polled = plugin
+            .handle_rpc("pollAgentLogs", &serde_json::json!({}), &inv)
+            .unwrap();
+        let entries = polled["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0]["executableSql"]
+            .as_str()
+            .unwrap()
+            .contains("'ACTIVE'"));
+
+        plugin
+            .handle_rpc("clearAgentLogs", &serde_json::json!({}), &inv)
+            .unwrap();
+        let polled_after = plugin
+            .handle_rpc("pollAgentLogs", &serde_json::json!({}), &inv)
+            .unwrap();
+        assert!(polled_after["entries"].as_array().unwrap().is_empty());
     }
 }

@@ -126,31 +126,6 @@ export function SqlLogTab({
     }
   };
 
-  const pollAgent = async () => {
-    try {
-      const res = await bridge.rpc<{ entries: Array<{ preparing: string; parameters: string; executableSql: string; totalRows?: number }> }>(
-        "pollAgentLogs",
-      );
-      if (res.entries.length === 0) {
-        onToast(isZh ? "未发现运行中的 MyBatis 探针或暂无 SQL 日志" : "No live SQL logs captured from local agent");
-        return;
-      }
-      setEntries(
-        res.entries.map((e) => ({
-          preparing: e.preparing,
-          rawParameters: e.parameters,
-          parsedParams: [],
-          executableSql: e.executableSql,
-          formattedSql: e.executableSql,
-          totalRows: e.totalRows ?? null,
-        })),
-      );
-      setSummaryText(`Live ${res.entries.length}`);
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   const pullLiveConsole = async () => {
     try {
       const res = await bridge.rpc<{ entries: ParsedSqlLogDto[]; runCount?: number }>(
@@ -210,9 +185,6 @@ export function SqlLogTab({
         </button>
         <button className="mb-btn" onClick={readClipboard}>
           {isZh ? "从剪贴板导入" : "From Clipboard"}
-        </button>
-        <button className="mb-btn" onClick={pollAgent}>
-          {isZh ? "读取实时探针 SQL" : "Live Agent Capture"}
         </button>
         <button className="mb-btn" onClick={pullLiveConsole}>
           {isZh ? "控制台实时日志" : "Live Console SQL"}

@@ -69,7 +69,5 @@
   "Discovers connected data sources, schemas, and table/column/foreign-key metadata for completion, inspections, and code generation.": "读取已连接数据源、Schema 及表/列/外键元数据，用于补全、静态检查与代码生成。",
   "Executes evaluated dynamic MyBatis SQL or restored log SQL against an already connected project data source.": "在已连接的项目数据源上执行求值后的动态 SQL 或还原后的日志 SQL。",
   "Queries language server type definitions, hover signatures, and external JAR symbols (jdt://) to enrich MyBatis entity resolution, hover, and completion docs.": "查询语言服务器类型定义、悬停签名与外部 JAR 符号 (jdt://)，用于增强实体解析、悬停与补全文档。",
-  "Streams Run/Debug console output live to automatically capture and restore MyBatis Preparing/Parameters SQL logs.": "实时接收 Run/Debug 控制台输出流，自动捕获并还原 MyBatis Preparing/Parameters SQL 日志。",
-  "Polls the optional local Java SQL capture agent on loopback 127.0.0.1.": "轮询本地回环地址 127.0.0.1 上的可选 Java SQL 捕获探针。",
-  "Polls the optional local Java SQL capture agent on localhost.": "轮询 localhost 上的可选 Java SQL 捕获探针。"
+  "Streams Run/Debug console output live to automatically capture and restore MyBatis Preparing/Parameters SQL logs.": "实时接收 Run/Debug 控制台输出流，自动捕获并还原 MyBatis Preparing/Parameters SQL 日志。"
 }
