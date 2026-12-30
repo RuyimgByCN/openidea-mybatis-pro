@@ -1,6 +1,6 @@
 # MyBatisCodeHelperPro for OpenIDEA (`ruyimg.mybatis-pro`)
 
-Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.4`, `engines.openidea = "^1.26"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, live Run Console SQL log restoration, MCP tools, and AI Skills.
+Full-featured **MyBatisCodeHelperPro** port for OpenIDEA (`v0.8.5`, `engines.openidea = "^1.26"`), built in **pure Rust (`wasm32-wasip2`)** for navigation, dynamic method-name SQL generation, OGNL/XML/QueryWrapper intelligence, CRUD & schema code generation, live Run Console SQL log restoration, MCP tools, and AI Skills.
 
 ## Features
 

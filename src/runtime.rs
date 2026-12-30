@@ -499,6 +499,12 @@ const SQLSTATE_NO_DB_SELECTED: &str = "3D000";
 /// Upper bound on how many schema names are embedded verbatim in the no-database hint.
 const MAX_SCHEMAS_IN_HINT: usize = 15;
 
+/// A per-database target (`<id>:<database>`) has no pooled connection yet — the host keeps
+/// connection pools per target and only the Database tool window (or a native console) opens one.
+pub fn is_unconnected_target_error(raw: &str) -> bool {
+    raw.contains("Connect the data source in the Database tool window first")
+}
+
 pub fn execute_database_sql(
     project: &Project,
     source_id: &str,
@@ -525,16 +531,28 @@ fn enrich_no_database_error(project: &Project, source_id: &str, err: Error) -> E
     if !is_no_database_error(&raw) {
         return err;
     }
+    // A per-database target (`<id>:<database>`) is not the bare source id the data-source
+    // registry knows — strip the database suffix before looking up source metadata.
+    let bare_source = source_id
+        .rsplit_once(':')
+        .map(|(id, _)| id)
+        .unwrap_or(source_id);
     let has_no_default_db = project
         .connected_data_sources()
         .ok()
-        .and_then(|list| list.into_iter().find(|s| s.source_id == source_id))
+        .and_then(|list| {
+            list.into_iter()
+                .find(|s| s.source_id == bare_source || s.source_id == source_id)
+        })
         .map(|s| s.database.as_deref().map(str::trim).unwrap_or("").is_empty())
         .unwrap_or(false);
     if !has_no_default_db {
         return err;
     }
-    let schemas = project.database_schemas(source_id).unwrap_or_default();
+    let schemas = project
+        .database_schemas(bare_source)
+        .or_else(|_| project.database_schemas(source_id))
+        .unwrap_or_default();
     Error::Invalid(build_no_database_message(&raw, &schemas))
 }
 

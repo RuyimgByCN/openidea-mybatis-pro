@@ -28,6 +28,8 @@ export function SqlLogTab({
   const [rowSourceLabels, setRowSourceLabels] = useState<Record<number, string>>({});
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
   const [runningIdx, setRunningIdx] = useState<number | null>(null);
+  const [dbSchemas, setDbSchemas] = useState<string[]>([]);
+  const [selectedSchema, setSelectedSchema] = useState("");
 
   useEffect(() => {
     const nextSources = snapshot.connectedSources ?? [];
@@ -38,24 +40,60 @@ export function SqlLogTab({
     });
   }, [snapshot.connectedSources]);
 
+  // Load the database (schema) list for the selected source, so a source without a default
+  // database can still run restored SQL by picking the target database explicitly.
+  useEffect(() => {
+    setSelectedSchema("");
+    if (!sourceId) {
+      setDbSchemas([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await bridge.rpc<{ schemas?: string[] }>("listDbSchemas", { sourceId });
+        if (!cancelled) setDbSchemas(res.schemas ?? []);
+      } catch {
+        if (!cancelled) setDbSchemas([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceId]);
+
   const refreshSources = async (silent = false) => {
     try {
-      const res = await bridge.rpc<{
-        sources?: ConnectedDataSourceDto[];
-        denied?: boolean;
-        message?: string;
-      }>("listConnectedSources");
-      if (res.denied) {
-        if (!silent) {
-          onToast(
-            isZh
-              ? "缺少 database.schema 权限，请在插件权限中允许或先信任当前项目"
-              : res.message || "Missing database.schema permission or project not trusted",
-          );
+      const listSources = async (): Promise<ConnectedDataSourceDto[]> => {
+        const res = await bridge.rpc<{
+          sources?: ConnectedDataSourceDto[];
+          denied?: boolean;
+          message?: string;
+        }>("listConnectedSources");
+        if (res.denied) {
+          if (!silent) {
+            onToast(
+              isZh
+                ? "缺少 database.schema 权限，请在插件权限中允许或先信任当前项目"
+                : res.message || "Missing database.schema permission or project not trusted",
+            );
+          }
+          return [];
         }
-        return;
+        return res.sources ?? [];
+      };
+      let next = await listSources();
+      if (next.length === 0) {
+        // Nothing connected yet: register the project's spring.datasource as a plugin-owned
+        // source and connect it automatically, instead of sending the user to the Database
+        // tool window to connect by hand.
+        try {
+          await bridge.rpc("syncDatasource");
+          next = await listSources();
+        } catch {
+          // spring config may be absent — keep the empty list quietly
+        }
       }
-      const next = res.sources ?? [];
       setSources(next);
       setSourceId((cur) => {
         if (next.length === 0) return "";
@@ -120,12 +158,24 @@ export function SqlLogTab({
       return next;
     });
     try {
-      const res = await bridge.rpc<QueryResultDto & { sourceId?: string }>("executeSql", {
+      const res = await bridge.rpc<
+        QueryResultDto & { sourceId?: string; openedInConsole?: boolean; schema?: string }
+      >("executeSql", {
         sourceId: sourceId || undefined,
+        schema: selectedSchema || undefined,
         sql,
         maxRows: 100,
         explain,
       });
+      if (res.openedInConsole) {
+        onToast(
+          isZh
+            ? `该数据库尚无活动连接，已在查询控制台打开（数据库 ${res.schema ?? ""} 已选），请在控制台点击执行`
+            : "No live connection for that database yet — opened in the Query Console with the database preselected, run it there",
+        );
+        setRunningIdx((cur) => (cur === idx ? null : cur));
+        return;
+      }
       const usedSource = sources.find((s) => s.sourceId === (res.sourceId || sourceId));
       const label = usedSource ? formatDataSourceLabel(usedSource, isZh) : (res.sourceId ?? "");
       setRowResults((prev) => ({ ...prev, [idx]: res }));
@@ -310,6 +360,23 @@ export function SqlLogTab({
             ))
           )}
         </select>
+        <select
+          className="mb-select"
+          style={{ minWidth: 110 }}
+          value={selectedSchema}
+          disabled={noSources || dbSchemas.length === 0}
+          onChange={(e) => setSelectedSchema(e.target.value)}
+          title={
+            selectedSource && !selectedSource.database?.trim()
+              ? (isZh ? "该数据源未配置默认库，请选择目标数据库后执行" : "No default database configured — pick the target database")
+              : (isZh ? "选择执行所在的数据库" : "Database to run against")
+          }
+        >
+          <option value="">{isZh ? "(数据源默认库)" : "(Source default DB)"}</option>
+          {dbSchemas.map((db) => (
+            <option key={db} value={db}>{db}</option>
+          ))}
+        </select>
         <button className="mb-btn sm" onClick={() => void refreshSources(false)}>
           {isZh ? "刷新数据源" : "Refresh Sources"}
         </button>
@@ -328,8 +395,8 @@ export function SqlLogTab({
       {noSources && (
         <div className="mb-hint-warn">
           {isZh
-            ? "当前没有「已连接」的数据源（Database 工具窗口中已配置但未建立连接的源不会出现在这里）。请先在右侧 Database 工具窗口连接目标数据源，再点「刷新数据源」。"
-            : "No actively connected data source yet (configured but disconnected sources in the Database tool window are not returned by OpenIDEA). Connect a data source there first, then click Refresh Sources."}
+            ? "当前没有「已连接」的数据源（IDE 重启后数据源连接会断开）。请在 Database 工具窗口展开任意数据源的库列表完成连接（每次会话一次），再点「刷新数据源」；或让 AI 助手调用一次 list_database_schemas，它会自动建立连接。标准 Spring 项目会尝试从 spring.datasource 自动注册并连接。"
+            : "No actively connected data source yet (IDE restarts drop the connections). Expand any data source's schema list in the Database tool window to connect it (once per session), then click Refresh Sources — or have your AI assistant call list_database_schemas once, which connects it automatically. Standard Spring projects are auto-registered from spring.datasource."}
         </div>
       )}
       {selectedSourceMissingDb && (

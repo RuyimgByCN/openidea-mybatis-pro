@@ -28,6 +28,10 @@
     "maxRows": {
       "type": "integer",
       "description": "Maximum rows to return (clamped by host to 1..=1000, default 100)."
+    },
+    "schema": {
+      "type": "string",
+      "description": "Optional database/schema to run against when the data source has no default database configured (e.g. `baf` runs on `<sourceId>:baf`). Must be a database name from the data source."
     }
   },
   "additionalProperties": false

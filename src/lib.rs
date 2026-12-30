@@ -53,9 +53,9 @@ use crate::providers::{
 };
 use crate::runtime::{
     build_explain_sql, execute_database_sql, inspect_database_table,
-    list_connected_sources, list_database_schemas, list_database_tables, open_database_console,
-    open_database_table_data, resolve_semantic_type_summary,
-    sync_connected_database_schemas, sync_datasource_to_openidea,
+    is_unconnected_target_error, list_connected_sources, list_database_schemas,
+    list_database_tables, open_database_console, open_database_table_data,
+    resolve_semantic_type_summary, sync_connected_database_schemas, sync_datasource_to_openidea,
 };
 use crate::text_util::{ident_word_at, path_within_root, position_contains, snake_to_camel};
 
@@ -1533,6 +1533,17 @@ impl MyBatisPlugin {
                     .ok_or_else(|| Error::Invalid("Missing `sql`".into()))?;
                 let source_id =
                     self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let schema = params["schema"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(db) = schema
+                    && db.contains(':')
+                {
+                    return Err(Error::Invalid(
+                        "Invalid schema name (must be a database from the data source)".into(),
+                    ));
+                }
                 let explain = params["explain"].as_bool().unwrap_or(false);
                 let final_sql = if explain {
                     let driver = list_connected_sources(&proj)
@@ -1548,13 +1559,61 @@ impl MyBatisPlugin {
                     raw_sql.trim().to_owned()
                 };
                 let max_rows = params["maxRows"].as_u64().map(|n| n as u32);
-                let result = execute_database_sql(&proj, &source_id, &final_sql, max_rows)?;
+                // `<source_id>:<database>` is the host's per-database connection target
+                // (ide_db splits it back into source + database and selects the database on
+                // the connection), so a MySQL source without a default database can still run.
+                let exec_source = match schema {
+                    Some(db) => format!("{source_id}:{db}"),
+                    None => source_id.clone(),
+                };
+                let result = match execute_database_sql(&proj, &exec_source, &final_sql, max_rows) {
+                    Ok(result) => result,
+                    Err(e) if schema.is_some() && is_unconnected_target_error(&e.to_string()) => {
+                        // The per-database target has no live connection yet — open the IDE's
+                        // native query console with the database selected and the SQL prefilled.
+                        open_database_console(&proj, &source_id, Some(&final_sql), schema)?;
+                        let mut val = json!({
+                            "columns": [],
+                            "rows": [],
+                            "affected": null,
+                            "hasMore": false,
+                            "elapsedMs": 0,
+                            "openedInConsole": true,
+                        });
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("executedSql".into(), json!(final_sql));
+                            obj.insert("sourceId".into(), json!(exec_source));
+                            if let Some(db) = schema {
+                                obj.insert("schema".into(), json!(db));
+                            }
+                        }
+                        return Ok(val);
+                    }
+                    Err(e) => return Err(e),
+                };
                 let mut val = serde_json::to_value(result).unwrap_or(Value::Null);
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("executedSql".into(), json!(final_sql));
-                    obj.insert("sourceId".into(), json!(source_id));
+                    obj.insert("sourceId".into(), json!(exec_source));
+                    if let Some(db) = schema {
+                        obj.insert("schema".into(), json!(db));
+                    }
                 }
                 Ok(val)
+            }
+
+            "listDbSchemas" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id = params["sourceId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Invalid("Missing `sourceId`".into()))?;
+                let mut schemas = list_database_schemas(&proj, source_id)?;
+                schemas.truncate(500);
+                Ok(json!({ "schemas": schemas }))
             }
 
             "sendToOutput" => {

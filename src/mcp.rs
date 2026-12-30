@@ -636,9 +636,45 @@ pub fn handle_mcp_call(
             };
 
             let max_rows = args["maxRows"].as_u64().map(|n| n as u32);
-            let result = execute_database_sql(&proj, &source_id, &executed_sql, max_rows)?;
+            // Optional per-call database selection: `<source_id>:<database>` is the host's
+            // per-database connection target, so sources without a default database can run.
+            let schema = args["schema"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(db) = schema
+                && db.contains(':')
+            {
+                return Err(Error::Invalid(
+                    "Invalid schema name (must be a database from the data source)".into(),
+                ));
+            }
+            let exec_source = match schema {
+                Some(db) => format!("{source_id}:{db}"),
+                None => source_id.clone(),
+            };
+            let result = match execute_database_sql(&proj, &exec_source, &executed_sql, max_rows) {
+                Ok(result) => result,
+                Err(e)
+                    if schema.is_some()
+                        && crate::runtime::is_unconnected_target_error(&e.to_string()) =>
+                {
+                    // No pooled connection for the per-database target yet. MCP tool calls
+                    // cannot open windows (window requests need a command/event context), so
+                    // point the caller at the paths that can connect instead.
+                    return Ok(json!({
+                        "sourceId": exec_source,
+                        "executedSql": executed_sql,
+                        "connected": false,
+                        "schema": schema,
+                        "note": "No live connection exists for this database target yet (`<sourceId>:<db>` targets are connection-scoped). Either run the statement once from the plugin's Dynamic SQL / SQL Log panel (it opens the Query Console with the database preselected), select the database in the OpenIDEA Database tool window so its connection is established, or use a data source that already has an active connection."
+                    })
+                    .to_string());
+                }
+                Err(e) => return Err(e),
+            };
             Ok(json!({
-                "sourceId": source_id,
+                "sourceId": exec_source,
                 "executedSql": executed_sql,
                 "columns": result.columns,
                 "rows": result.rows,
