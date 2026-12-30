@@ -494,6 +494,11 @@ pub fn build_explain_sql(sql: &str, driver: &str) -> String {
     }
 }
 
+/// MySQL SQLSTATE for "no default database selected".
+const SQLSTATE_NO_DB_SELECTED: &str = "3D000";
+/// Upper bound on how many schema names are embedded verbatim in the no-database hint.
+const MAX_SCHEMAS_IN_HINT: usize = 15;
+
 pub fn execute_database_sql(
     project: &Project,
     source_id: &str,
@@ -505,8 +510,76 @@ pub fn execute_database_sql(
         return Err(Error::Invalid("SQL statement cannot be empty".into()));
     }
     let limit = max_rows.unwrap_or(100).clamp(1, 1000);
-    let res = project.database_execute_query(source_id, trimmed, Some(limit))?;
-    Ok(res.into())
+    project
+        .database_execute_query(source_id, trimmed, Some(limit))
+        .map(Into::into)
+        .map_err(|e| enrich_no_database_error(project, source_id, e))
+}
+
+/// Rewrites `[3D000] No database selected` failures into an actionable error when the target
+/// data source has no default database configured, listing the schemas the user can qualify
+/// table names with. Any other failure — or a source that does have a default database —
+/// passes through untouched.
+fn enrich_no_database_error(project: &Project, source_id: &str, err: Error) -> Error {
+    let raw = err.to_string();
+    if !is_no_database_error(&raw) {
+        return err;
+    }
+    let has_default_db = project
+        .connected_data_sources()
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.source_id == source_id))
+        .and_then(|s| s.database)
+        .map(|d| !d.trim().is_empty())
+        .unwrap_or(false);
+    if has_default_db {
+        return err;
+    }
+    let schemas = project.database_schemas(source_id).unwrap_or_default();
+    Error::Invalid(build_no_database_message(&raw, &schemas))
+}
+
+/// Matches the MySQL "no default database selected" failure by SQLSTATE or message text.
+fn is_no_database_error(raw: &str) -> bool {
+    raw.contains(SQLSTATE_NO_DB_SELECTED) || raw.contains("No database selected")
+}
+
+/// Builds the actionable message shown when execution fails because the session has no default
+/// database: keeps the original error, explains why, and lists schemas to qualify tables with.
+fn build_no_database_message(raw: &str, schemas: &[String]) -> String {
+    format!(
+        "{raw}\nThis data source has no default database configured, so unqualified table names cannot be resolved. \
+Fix either way: (1) set a default database on this data source in OpenIDEA Database tool window; \
+(2) qualify table names with the schema, e.g. `mydb.sys_user`. Available schemas: {}",
+        format_no_database_hint(schemas)
+    )
+}
+
+/// Formats the schema list for the no-database hint: user schemas first (system schemas are
+/// skipped unless nothing else exists), capped at [`MAX_SCHEMAS_IN_HINT`] entries.
+fn format_no_database_hint(schemas: &[String]) -> String {
+    if schemas.is_empty() {
+        return "(schema list unavailable — connect the data source first)".into();
+    }
+    let user_schemas: Vec<&String> = schemas.iter().filter(|s| !is_system_schema(s)).collect();
+    let shown: Vec<&String> = if user_schemas.is_empty() {
+        schemas.iter().collect()
+    } else {
+        user_schemas
+    };
+    if shown.len() <= MAX_SCHEMAS_IN_HINT {
+        shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+    } else {
+        format!(
+            "{}, … ({} more)",
+            shown[..MAX_SCHEMAS_IN_HINT]
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            shown.len() - MAX_SCHEMAS_IN_HINT
+        )
+    }
 }
 
 pub fn sync_datasource_to_openidea(project: &Project, cfg: &MyBatisConfig) -> Result<String, openidea_plugin::Error> {
@@ -665,4 +738,61 @@ pub(crate) fn parse_jdbc_url(
     }
 
     (driver, None, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_database_hint_lists_user_schemas_first() {
+        let schemas = vec![
+            "information_schema".to_string(),
+            "mysql".to_string(),
+            "baf".to_string(),
+            "sys_user_db".to_string(),
+        ];
+        let hint = format_no_database_hint(&schemas);
+        assert_eq!(hint, "baf, sys_user_db");
+    }
+
+    #[test]
+    fn no_database_hint_falls_back_when_only_system_schemas() {
+        let schemas = vec!["mysql".to_string(), "sys".to_string()];
+        assert_eq!(format_no_database_hint(&schemas), "mysql, sys");
+    }
+
+    #[test]
+    fn no_database_hint_caps_long_schema_lists() {
+        let schemas: Vec<String> = (0..85).map(|i| format!("db_{i:02}")).collect();
+        let hint = format_no_database_hint(&schemas);
+        assert!(hint.starts_with("db_00, "));
+        assert!(hint.contains("… (70 more)"));
+        assert!(!hint.contains("db_84"));
+    }
+
+    #[test]
+    fn no_database_hint_handles_empty_schema_list() {
+        assert!(format_no_database_hint(&[]).contains("unavailable"));
+    }
+
+    #[test]
+    fn no_database_error_matches_sqlstate_and_message() {
+        assert!(is_no_database_error("[3D000] No database selected"));
+        assert!(is_no_database_error("java.sql.SQLException: No database selected"));
+        assert!(!is_no_database_error("[42S02] Table 'mydb.sys_user' doesn't exist"));
+        assert!(!is_no_database_error("Access denied for user"));
+    }
+
+    #[test]
+    fn no_database_message_keeps_raw_error_and_lists_schemas() {
+        let msg = build_no_database_message(
+            "[3D000] No database selected",
+            &["baf".to_string(), "report".to_string()],
+        );
+        assert!(msg.starts_with("[3D000] No database selected"));
+        assert!(msg.contains("no default database configured"));
+        assert!(msg.contains("mydb.sys_user"));
+        assert!(msg.contains("baf, report"));
+    }
 }
