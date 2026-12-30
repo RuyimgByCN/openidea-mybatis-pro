@@ -2095,11 +2095,25 @@ impl Plugin for MyBatisPlugin {
                 if let Some(a) = arg
                     && let Some((ns, sid)) = a.split_once('#')
                 {
-                    self.open_panel_tab(
-                        "dynamicsql",
-                        Some(json!({ "namespace": ns, "statementId": sid })),
-                        ctx,
-                    );
+                    let root = self.ensure_project_scanned(Some(ctx));
+                    let stmt_body = {
+                        let model = self.cache.get_or_init(&root);
+                        model
+                            .all_xmls()
+                            .into_iter()
+                            .find(|x| x.namespace == ns || x.namespace.ends_with(&format!(".{ns}")))
+                            .and_then(|xml| {
+                                xml.statements
+                                    .into_iter()
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.raw_body)
+                            })
+                    };
+                    let mut payload = json!({ "namespace": ns, "statementId": sid });
+                    if let Some(body) = stmt_body {
+                        payload["xmlSnippet"] = json!(body);
+                    }
+                    self.open_panel_tab("dynamicsql", Some(payload), ctx);
                     return Ok(None);
                 }
                 if let Some(editor) = ctx.editor()
@@ -2116,13 +2130,23 @@ impl Plugin for MyBatisPlugin {
                             xml.statements
                                 .iter()
                                 .find(|s| position_contains(s.full_range, caret))
-                                .map(|stmt| (xml.namespace.clone(), stmt.id.clone()))
+                                .map(|stmt| {
+                                    (
+                                        xml.namespace.clone(),
+                                        stmt.id.clone(),
+                                        stmt.raw_body.clone(),
+                                    )
+                                })
                         })
                     };
-                    if let Some((ns, stmt_id)) = target_stmt {
+                    if let Some((ns, stmt_id, raw_body)) = target_stmt {
                         self.open_panel_tab(
                             "dynamicsql",
-                            Some(json!({ "namespace": ns, "statementId": stmt_id })),
+                            Some(json!({
+                                "namespace": ns,
+                                "statementId": stmt_id,
+                                "xmlSnippet": raw_body,
+                            })),
                             ctx,
                         );
                         return Ok(None);
@@ -3574,16 +3598,44 @@ impl McpProvider for MyBatisPlugin {
         {
             match tool {
                 "validate_mybatis_mapper" => self.open_panel_tab("mappers", None, ctx),
-                "run_mybatis_sql" => self.open_panel_tab(
-                    "dynamicsql",
-                    Some(json!({
+                "run_mybatis_sql" => {
+                    // namespace/statementId mode: resolve the statement body so the Dynamic SQL
+                    // tab opens with the snippet filled in, matching the gutter-click behavior.
+                    let mut payload = json!({
                         "xmlSnippet": args["xmlSnippet"],
                         "namespace": args["namespace"],
                         "statementId": args["statementId"],
                         "params": args["params"],
-                    })),
-                    ctx,
-                ),
+                    });
+                    let has_snippet = args["xmlSnippet"]
+                        .as_str()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !has_snippet
+                        && let (Some(ns), Some(sid)) =
+                            (args["namespace"].as_str(), args["statementId"].as_str())
+                    {
+                        let stmt_body = {
+                            let model = self.cache.get_or_init(&root);
+                            model
+                                .all_xmls()
+                                .into_iter()
+                                .find(|x| {
+                                    x.namespace == ns || x.namespace.ends_with(&format!(".{ns}"))
+                                })
+                                .and_then(|xml| {
+                                    xml.statements
+                                        .into_iter()
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.raw_body)
+                                })
+                        };
+                        if let Some(body) = stmt_body {
+                            payload["xmlSnippet"] = json!(body);
+                        }
+                    }
+                    self.open_panel_tab("dynamicsql", Some(payload), ctx)
+                }
                 "convert_mybatis_log" => {
                     self.open_panel_tab("sqllog", Some(json!({ "rawLog": args["log"] })), ctx)
                 }
@@ -8089,6 +8141,41 @@ public interface BillControlLogService extends IService<BillControlLog> {}
         assert!(
             (1..=500).contains(&inserts),
             "rowCount must be clamped to 1..=500, got {inserts} inserts"
+        );
+    }
+
+    #[test]
+    fn evaluate_statement_gutter_click_pastes_snippet_into_dynamic_sql_tab() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "clipboard",
+            "ui.notify",
+        ]);
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        plugin
+            .run_command(
+                "evaluate-statement-at-caret",
+                &inv,
+                Some("com.example.mapper.SysUserMapper#selectByStatus"),
+            )
+            .unwrap();
+        let (_, view_raw) = mock.view_messages().last().cloned().unwrap();
+        let msg: Value = serde_json::from_str(&view_raw).unwrap();
+        let payload = &msg["pending"]["payload"];
+        assert_eq!(payload["namespace"], "com.example.mapper.SysUserMapper");
+        assert_eq!(payload["statementId"], "selectByStatus");
+        let snippet = payload["xmlSnippet"].as_str().unwrap_or_default();
+        assert!(
+            !snippet.trim().is_empty(),
+            "gutter click must paste the statement XML into the snippet payload"
+        );
+        assert!(
+            snippet.contains("sys_user"),
+            "snippet must carry the statement body, got: {snippet}"
         );
     }
 }

@@ -211,7 +211,16 @@ export function DynamicSqlTab({
       typeof pendingPayload.statementId === "string" && pendingPayload.statementId
         ? pendingPayload.statementId
         : undefined;
-    if (!pendingNs && !pendingStmt) return;
+    const pendingSnippet =
+      typeof pendingPayload.xmlSnippet === "string" && pendingPayload.xmlSnippet.trim()
+        ? pendingPayload.xmlSnippet
+        : undefined;
+    if (!pendingNs && !pendingStmt && !pendingSnippet) return;
+    if (pendingSnippet) {
+      // Gutter click / MCP revealUi carries the statement body — paste it into the snippet box
+      // so the panel shows the actual SQL being evaluated, not just the dropdown selection.
+      setXmlSnippet(pendingSnippet);
+    }
     const next = resolveDynamicSelection(snapshot.xmlMappers, namespace, statementId, {
       namespace: pendingNs,
       statementId: pendingStmt,
@@ -220,6 +229,8 @@ export function DynamicSqlTab({
       setNamespace(next.namespace);
       setStatementId(next.statementId);
       setParamsEdited(false);
+    }
+    if (pendingSnippet) {
       setResult(null);
       setQueryResult(null);
       setQueryError(null);
