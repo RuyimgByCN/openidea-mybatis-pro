@@ -414,7 +414,7 @@ export function SqlLogTab({
             : "No actively connected data source yet (IDE restarts drop the connections). Expand any data source's schema list in the Database tool window to connect it (once per session), then click Refresh Sources — or have your AI assistant call list_database_schemas once, which connects it automatically. Standard Spring projects are auto-registered from spring.datasource."}
         </div>
       )}
-      {selectedSourceMissingDb && (
+      {selectedSourceMissingDb && !selectedSchema && (
         <div className="mb-hint-warn">
           {isZh
             ? "当前数据源未配置默认库，无库名前缀的表名执行时会报错 [3D000]。"
