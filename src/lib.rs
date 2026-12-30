@@ -53,9 +53,9 @@ use crate::providers::{
 };
 use crate::runtime::{
     build_explain_sql, execute_database_sql, inspect_database_table,
-    list_connected_sources, list_database_schemas, list_database_tables, open_database_console,
-    open_database_table_data, resolve_semantic_type_summary,
-    sync_connected_database_schemas, sync_datasource_to_openidea,
+    is_unconnected_target_error, list_connected_sources, list_database_schemas,
+    list_database_tables, open_database_console, open_database_table_data,
+    resolve_semantic_type_summary, sync_connected_database_schemas, sync_datasource_to_openidea,
 };
 use crate::text_util::{ident_word_at, path_within_root, position_contains, snake_to_camel};
 
@@ -1533,6 +1533,17 @@ impl MyBatisPlugin {
                     .ok_or_else(|| Error::Invalid("Missing `sql`".into()))?;
                 let source_id =
                     self.resolve_source_id_for_query(&proj, params["sourceId"].as_str())?;
+                let schema = params["schema"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(db) = schema
+                    && db.contains(':')
+                {
+                    return Err(Error::Invalid(
+                        "Invalid schema name (must be a database from the data source)".into(),
+                    ));
+                }
                 let explain = params["explain"].as_bool().unwrap_or(false);
                 let final_sql = if explain {
                     let driver = list_connected_sources(&proj)
@@ -1548,12 +1559,61 @@ impl MyBatisPlugin {
                     raw_sql.trim().to_owned()
                 };
                 let max_rows = params["maxRows"].as_u64().map(|n| n as u32);
-                let result = execute_database_sql(&proj, &source_id, &final_sql, max_rows)?;
+                // `<source_id>:<database>` is the host's per-database connection target
+                // (ide_db splits it back into source + database and selects the database on
+                // the connection), so a MySQL source without a default database can still run.
+                let exec_source = match schema {
+                    Some(db) => format!("{source_id}:{db}"),
+                    None => source_id.clone(),
+                };
+                let result = match execute_database_sql(&proj, &exec_source, &final_sql, max_rows) {
+                    Ok(result) => result,
+                    Err(e) if schema.is_some() && is_unconnected_target_error(&e.to_string()) => {
+                        // The per-database target has no live connection yet — open the IDE's
+                        // native query console with the database selected and the SQL prefilled.
+                        open_database_console(&proj, &source_id, Some(&final_sql), schema)?;
+                        let mut val = json!({
+                            "columns": [],
+                            "rows": [],
+                            "affected": null,
+                            "hasMore": false,
+                            "elapsedMs": 0,
+                            "openedInConsole": true,
+                        });
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("executedSql".into(), json!(final_sql));
+                            obj.insert("sourceId".into(), json!(exec_source));
+                            if let Some(db) = schema {
+                                obj.insert("schema".into(), json!(db));
+                            }
+                        }
+                        return Ok(val);
+                    }
+                    Err(e) => return Err(e),
+                };
                 let mut val = serde_json::to_value(result).unwrap_or(Value::Null);
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("executedSql".into(), json!(final_sql));
+                    obj.insert("sourceId".into(), json!(exec_source));
+                    if let Some(db) = schema {
+                        obj.insert("schema".into(), json!(db));
+                    }
                 }
                 Ok(val)
+            }
+
+            "listDbSchemas" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::Invalid("Open a project first".into()))?;
+                let source_id = params["sourceId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Invalid("Missing `sourceId`".into()))?;
+                let mut schemas = list_database_schemas(&proj, source_id)?;
+                schemas.truncate(500);
+                Ok(json!({ "schemas": schemas }))
             }
 
             "sendToOutput" => {
@@ -2094,11 +2154,25 @@ impl Plugin for MyBatisPlugin {
                 if let Some(a) = arg
                     && let Some((ns, sid)) = a.split_once('#')
                 {
-                    self.open_panel_tab(
-                        "dynamicsql",
-                        Some(json!({ "namespace": ns, "statementId": sid })),
-                        ctx,
-                    );
+                    let root = self.ensure_project_scanned(Some(ctx));
+                    let stmt_body = {
+                        let model = self.cache.get_or_init(&root);
+                        model
+                            .all_xmls()
+                            .into_iter()
+                            .find(|x| x.namespace == ns || x.namespace.ends_with(&format!(".{ns}")))
+                            .and_then(|xml| {
+                                xml.statements
+                                    .into_iter()
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.raw_body)
+                            })
+                    };
+                    let mut payload = json!({ "namespace": ns, "statementId": sid });
+                    if let Some(body) = stmt_body {
+                        payload["xmlSnippet"] = json!(body);
+                    }
+                    self.open_panel_tab("dynamicsql", Some(payload), ctx);
                     return Ok(None);
                 }
                 if let Some(editor) = ctx.editor()
@@ -2115,13 +2189,23 @@ impl Plugin for MyBatisPlugin {
                             xml.statements
                                 .iter()
                                 .find(|s| position_contains(s.full_range, caret))
-                                .map(|stmt| (xml.namespace.clone(), stmt.id.clone()))
+                                .map(|stmt| {
+                                    (
+                                        xml.namespace.clone(),
+                                        stmt.id.clone(),
+                                        stmt.raw_body.clone(),
+                                    )
+                                })
                         })
                     };
-                    if let Some((ns, stmt_id)) = target_stmt {
+                    if let Some((ns, stmt_id, raw_body)) = target_stmt {
                         self.open_panel_tab(
                             "dynamicsql",
-                            Some(json!({ "namespace": ns, "statementId": stmt_id })),
+                            Some(json!({
+                                "namespace": ns,
+                                "statementId": stmt_id,
+                                "xmlSnippet": raw_body,
+                            })),
                             ctx,
                         );
                         return Ok(None);
@@ -3067,7 +3151,7 @@ impl Views for MyBatisPlugin {
                     let reply = match self.handle_rpc(method, &params, ctx) {
                         Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
                         Err(e) => {
-                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e}") })
                         }
                     };
                     let _ = host::post_view_message(VIEW_ID, &reply.to_string());
@@ -3141,7 +3225,7 @@ impl Views for MyBatisPlugin {
                     let reply = match self.handle_rpc(method, &params, ctx) {
                         Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
                         Err(e) => {
-                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e}") })
                         }
                     };
                     let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &reply.to_string());
@@ -3573,16 +3657,44 @@ impl McpProvider for MyBatisPlugin {
         {
             match tool {
                 "validate_mybatis_mapper" => self.open_panel_tab("mappers", None, ctx),
-                "run_mybatis_sql" => self.open_panel_tab(
-                    "dynamicsql",
-                    Some(json!({
+                "run_mybatis_sql" => {
+                    // namespace/statementId mode: resolve the statement body so the Dynamic SQL
+                    // tab opens with the snippet filled in, matching the gutter-click behavior.
+                    let mut payload = json!({
                         "xmlSnippet": args["xmlSnippet"],
                         "namespace": args["namespace"],
                         "statementId": args["statementId"],
                         "params": args["params"],
-                    })),
-                    ctx,
-                ),
+                    });
+                    let has_snippet = args["xmlSnippet"]
+                        .as_str()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !has_snippet
+                        && let (Some(ns), Some(sid)) =
+                            (args["namespace"].as_str(), args["statementId"].as_str())
+                    {
+                        let stmt_body = {
+                            let model = self.cache.get_or_init(&root);
+                            model
+                                .all_xmls()
+                                .into_iter()
+                                .find(|x| {
+                                    x.namespace == ns || x.namespace.ends_with(&format!(".{ns}"))
+                                })
+                                .and_then(|xml| {
+                                    xml.statements
+                                        .into_iter()
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.raw_body)
+                                })
+                        };
+                        if let Some(body) = stmt_body {
+                            payload["xmlSnippet"] = json!(body);
+                        }
+                    }
+                    self.open_panel_tab("dynamicsql", Some(payload), ctx)
+                }
                 "convert_mybatis_log" => {
                     self.open_panel_tab("sqllog", Some(json!({ "rawLog": args["log"] })), ctx)
                 }
@@ -5787,7 +5899,10 @@ mod tests {
             json!({ "sourceId": "pg:main", "sql": "SELECT 1" }),
         )
         .unwrap_err();
-        assert!(denied.contains("Denied"), "expected Denied without database.query: {denied}");
+        assert!(
+            denied.contains("permission denied") && denied.contains("database.query"),
+            "expected permission denied without database.query: {denied}"
+        );
         let mcp_denied = plugin
             .call(
                 "execute_mybatis_sql",
@@ -7967,5 +8082,159 @@ public interface BillControlLogService extends IService<BillControlLog> {}
             .handle_rpc("pollAgentLogs", &serde_json::json!({}), &inv)
             .unwrap();
         assert!(polled_after["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_namespace_suffix_ambiguity_lists_candidates_and_exact_match_wins() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        // A second mapper XML whose namespace shares the same simple-name suffix.
+        mock.add_file(
+            "/project/src/main/resources/mapper/OtherSysUserMapper.xml",
+            &SAMPLE_XML.replace(
+                "com.example.mapper.SysUserMapper",
+                "com.other.module.SysUserMapper",
+            ),
+        );
+        // A third mapper with a unique simple-name suffix (backwards-compat path).
+        mock.add_file(
+            "/project/src/main/resources/mapper/BillingMapper.xml",
+            &SAMPLE_XML.replace(
+                "com.example.mapper.SysUserMapper",
+                "com.example.mapper.BillingMapper",
+            ),
+        );
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // 1. Short-name lookup is ambiguous now: it must FAIL with both candidates instead of
+        //    silently evaluating (and potentially executing) the first match's SQL.
+        let err = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"SysUserMapper","statementId":"selectByStatus"}"#,
+                &inv,
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "expected ambiguity error: {msg}");
+        assert!(msg.contains("com.example.mapper.SysUserMapper"), "{msg}");
+        assert!(msg.contains("com.other.module.SysUserMapper"), "{msg}");
+
+        // 2. The fully qualified namespace keeps working.
+        let ok = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"com.example.mapper.SysUserMapper","statementId":"selectByStatus","params":{"status":"ACTIVE"}}"#,
+                &inv,
+            )
+            .unwrap();
+        assert!(ok.contains("selectByStatus") || ok.contains("executableSql"), "{ok}");
+
+        // 3. A unique suffix still resolves (backwards compatibility).
+        let unique = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"BillingMapper","statementId":"selectByStatus"}"#,
+                &inv,
+            )
+            .unwrap();
+        assert!(unique.contains("executableSql"), "{unique}");
+        // 4. The ambiguous short name must also fail for execution, not only evaluation.
+        let exec_err = plugin
+            .call(
+                "execute_mybatis_sql",
+                r#"{"namespace":"SysUserMapper","statementId":"selectByStatus","params":{"status":"ACTIVE"},"sourceId":"mysql:dev"}"#,
+                &inv,
+            )
+            .unwrap_err();
+        assert!(exec_err.to_string().contains("ambiguous"), "{exec_err}");
+    }
+
+    #[test]
+    fn mcp_convert_mybatis_log_caps_entries_and_reports_truncation() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        let mut log = String::new();
+        for i in 0..501 {
+            log.push_str(&format!(
+                "==>  Preparing: SELECT id FROM sys_user WHERE id = ?\n==> Parameters: {i}(Integer)\n"
+            ));
+        }
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let raw = plugin
+            .call(
+                "convert_mybatis_log",
+                &serde_json::json!({ "log": log }).to_string(),
+                &inv,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["totalEntries"], 501);
+        assert_eq!(res["returned"], 500);
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["entries"].as_array().unwrap().len(), 500);
+    }
+
+    #[test]
+    fn mcp_mock_data_row_count_is_clamped() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let raw = plugin
+            .call(
+                "generate_mybatis_code",
+                r#"{"mode":"mock_data","table":"sys_user","rowCount":100000}"#,
+                &inv,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        let sql = res["sql"].as_str().unwrap();
+        let inserts = sql.matches("INSERT INTO").count()
+            + sql.matches("insert into").count();
+        assert!(
+            (1..=500).contains(&inserts),
+            "rowCount must be clamped to 1..=500, got {inserts} inserts"
+        );
+    }
+
+    #[test]
+    fn evaluate_statement_gutter_click_pastes_snippet_into_dynamic_sql_tab() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "clipboard",
+            "ui.notify",
+        ]);
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        plugin
+            .run_command(
+                "evaluate-statement-at-caret",
+                &inv,
+                Some("com.example.mapper.SysUserMapper#selectByStatus"),
+            )
+            .unwrap();
+        let (_, view_raw) = mock.view_messages().last().cloned().unwrap();
+        let msg: Value = serde_json::from_str(&view_raw).unwrap();
+        let payload = &msg["pending"]["payload"];
+        assert_eq!(payload["namespace"], "com.example.mapper.SysUserMapper");
+        assert_eq!(payload["statementId"], "selectByStatus");
+        let snippet = payload["xmlSnippet"].as_str().unwrap_or_default();
+        assert!(
+            !snippet.trim().is_empty(),
+            "gutter click must paste the statement XML into the snippet payload"
+        );
+        assert!(
+            snippet.contains("sys_user"),
+            "snippet must carry the statement body, got: {snippet}"
+        );
     }
 }

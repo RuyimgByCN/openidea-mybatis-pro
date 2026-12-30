@@ -314,7 +314,6 @@ fn extract_preceding_doc(text: &str, decl_start: usize) -> String {
 }
 
 fn is_mybatis_mapper(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
-    let has_explicit_mapper_ann = has_annotation_token(&decl.annotations, "@Mapper");
     let extends_base_mapper = decl.extends_clause.contains("BaseMapper")
         || decl.extends_clause.contains("MPJBaseMapper")
         || decl.extends_clause.contains("Mapper<");
@@ -323,6 +322,26 @@ fn is_mybatis_mapper(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
         || body.contains("@Insert")
         || body.contains("@Update")
         || body.contains("@Delete");
+
+    let imports_ibatis_mapper = has_ibatis_mapper_import(imports);
+    let has_ibatis_fqn_ann =
+        has_annotation_token(&decl.annotations, "@org.apache.ibatis.annotations.Mapper");
+    let imports_mapstruct = imports.iter().any(|i| i.starts_with("org.mapstruct."));
+    let has_mapstruct_fqn_ann = has_annotation_token(&decl.annotations, "@org.mapstruct.Mapper");
+
+    // MapStruct `@Mapper` converters (e.g. `org.mapstruct.Mapper`, often named `*Mapper` or
+    // `*Translator`) share the simple annotation name with MyBatis `@Mapper`.
+    if (has_mapstruct_fqn_ann || imports_mapstruct)
+        && !imports_ibatis_mapper
+        && !has_ibatis_fqn_ann
+        && !extends_base_mapper
+        && !has_sql_ann
+    {
+        return false;
+    }
+
+    let has_explicit_mapper_ann =
+        has_ibatis_fqn_ann || has_annotation_token(&decl.annotations, "@Mapper");
 
     if has_explicit_mapper_ann || extends_base_mapper || has_sql_ann {
         return true;
@@ -370,6 +389,22 @@ fn is_mybatis_mapper(decl: &TypeDecl, text: &str, imports: &[String]) -> bool {
     }
 
     decl.name.ends_with("Mapper") || decl.name.ends_with("Dao")
+}
+
+fn has_ibatis_mapper_import(imports: &[String]) -> bool {
+    imports.iter().any(|i| {
+        i == "org.apache.ibatis.annotations.Mapper" || i == "org.apache.ibatis.annotations.*"
+    })
+}
+
+fn has_mybatis_mapper_annotation(annotations: &str, imports: &[String]) -> bool {
+    if has_annotation_token(annotations, "@org.apache.ibatis.annotations.Mapper") {
+        return true;
+    }
+    if !has_annotation_token(annotations, "@Mapper") {
+        return false;
+    }
+    !imports.iter().any(|i| i.starts_with("org.mapstruct.")) || has_ibatis_mapper_import(imports)
 }
 
 fn has_annotation_token(annotations: &str, ann: &str) -> bool {
@@ -517,7 +552,7 @@ fn build_mapper(
         entity_type,
         super_interfaces,
         methods,
-        has_mapper_annotation: decl.annotations.contains("@Mapper"),
+        has_mapper_annotation: has_mybatis_mapper_annotation(&decl.annotations, imports),
     }
 }
 
@@ -2058,5 +2093,55 @@ public interface BillControlLogRepository extends MPJBaseMapper<BillControlLog> 
 
         let (mpj_mappers, _) = parse_jvm_source("/p/BillControlLogRepository.java", mpj_mapper_src, "java");
         assert_eq!(mpj_mappers.len(), 1, "MPJBaseMapper must still be recognized");
+    }
+
+    #[test]
+    fn excludes_mapstruct_mappers_from_mybatis_mappers() {
+        let translator_src = r#"
+package com.cttnet.microservice.monitor.handler;
+import org.mapstruct.Mapper;
+import org.mapstruct.ReportingPolicy;
+import org.mapstruct.factory.Mappers;
+
+@Mapper(unmappedTargetPolicy = ReportingPolicy.IGNORE)
+@SuppressWarnings("all")
+public interface CityCloudLeaderTranslator {
+    CityCloudLeaderTranslator INSTANCE = Mappers.getMapper(CityCloudLeaderTranslator.class);
+}
+"#;
+        let mapstruct_named_mapper = r#"
+package com.example.convert;
+import org.mapstruct.*;
+
+@Mapper
+public interface UserMapper {
+    String toDto(String s);
+}
+"#;
+        let mapstruct_fqn_ann = r#"
+package com.example.convert;
+
+@org.mapstruct.Mapper
+public interface OrderMapper {
+    String toDto(String s);
+}
+"#;
+        let mybatis_with_wildcard_mapstruct = r#"
+package com.example.mapper;
+import org.apache.ibatis.annotations.Mapper;
+import org.mapstruct.*;
+
+@Mapper
+public interface RealUserMapper {
+    String findById(Long id);
+}
+"#;
+        assert!(parse_jvm_source("/p/CityCloudLeaderTranslator.java", translator_src, "java").0.is_empty());
+        assert!(parse_jvm_source("/p/UserMapper.java", mapstruct_named_mapper, "java").0.is_empty());
+        assert!(parse_jvm_source("/p/OrderMapper.java", mapstruct_fqn_ann, "java").0.is_empty());
+        assert_eq!(
+            parse_jvm_source("/p/RealUserMapper.java", mybatis_with_wildcard_mapstruct, "java").0.len(),
+            1
+        );
     }
 }

@@ -58,7 +58,7 @@
     },
     "rowCount": {
       "type": "integer",
-      "description": "Number of mock INSERT rows to generate (mock_data mode, 1-100)."
+      "description": "Number of mock INSERT rows to generate (mock_data mode, clamped to 1-500)."
     }
   },
   "required": ["mode"],

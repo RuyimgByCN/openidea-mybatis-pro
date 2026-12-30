@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { BridgeClient } from "../bridge";
 import { resolveTableDataTarget } from "../components/CodeGenTab";
+import {
+  formatDataSourceLabel,
+  inferParamsTemplate,
+  resolveDynamicSelection,
+} from "../components/DynamicSqlTab";
+import { formatQueryResultAsDelimited } from "../components/QueryResultTable";
 import { getStrings, isZhLocale } from "../i18n";
-import { DEMO_SNAPSHOT, type DdlTableDto } from "../types";
+import { DEMO_SNAPSHOT, type DdlTableDto, type XmlMapperDto } from "../types";
 
 describe("MyBatisCodeHelperPro WebView", () => {
   it("resolves English and Chinese localization strings", () => {
@@ -161,5 +167,100 @@ describe("MyBatisCodeHelperPro WebView", () => {
       schema: "schema_a",
       table: "users",
     });
+  });
+
+  it("resets stale Dynamic SQL namespace and statementId across switches and index refreshes", () => {
+    const dummyRange = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+    const xmlMappers: XmlMapperDto[] = [
+      {
+        namespace: "com.foo.UserMapper",
+        path: "UserMapper.xml",
+        resultMaps: [],
+        sqlFragments: [],
+        statements: [
+          { id: "selectById", kind: "select", line: 10, idRange: dummyRange, rawBody: "" },
+          { id: "selectList", kind: "select", line: 20, idRange: dummyRange, rawBody: "" },
+        ],
+      },
+      {
+        namespace: "com.foo.OrderMapper",
+        path: "OrderMapper.xml",
+        resultMaps: [],
+        sqlFragments: [],
+        statements: [
+          { id: "findOrders", kind: "select", line: 8, idRange: dummyRange, rawBody: "" },
+        ],
+      },
+    ];
+
+    // Switching namespace without statementId resets statementId to the target mapper's first statement.
+    expect(
+      resolveDynamicSelection(xmlMappers, "com.foo.UserMapper", "selectList", {
+        namespace: "com.foo.OrderMapper",
+      }),
+    ).toEqual({ namespace: "com.foo.OrderMapper", statementId: "findOrders" });
+
+    // Stale namespace or statementId after refresh falls back to valid entries.
+    expect(resolveDynamicSelection(xmlMappers, "com.foo.DeletedMapper", "oldStmt")).toEqual({
+      namespace: "com.foo.UserMapper",
+      statementId: "selectById",
+    });
+    expect(resolveDynamicSelection(xmlMappers, "com.foo.UserMapper", "deletedStmt")).toEqual({
+      namespace: "com.foo.UserMapper",
+      statementId: "selectById",
+    });
+
+    // Valid selection is preserved when still present.
+    expect(resolveDynamicSelection(xmlMappers, "com.foo.UserMapper", "selectList")).toEqual({
+      namespace: "com.foo.UserMapper",
+      statementId: "selectList",
+    });
+
+    // Empty xmlMappers keeps pending payload so a later index refresh can match it.
+    expect(
+      resolveDynamicSelection([], "", "", {
+        namespace: "com.foo.OrderMapper",
+        statementId: "findOrders",
+      }),
+    ).toEqual({ namespace: "com.foo.OrderMapper", statementId: "findOrders" });
+  });
+
+  it("formats datasource labels, infers params template, and exports CSV/TSV", () => {
+    expect(
+      formatDataSourceLabel({ sourceId: "m1", name: "Local", driver: "mysql", database: "baf" }, false),
+    ).toBe("Local (mysql · baf)");
+    expect(
+      formatDataSourceLabel({ sourceId: "m2", name: "NoDb", driver: "mysql", database: "" }, true),
+    ).toBe("NoDb (mysql · 未设默认库)");
+
+    const inferred = inferParamsTemplate(`
+      SELECT * FROM sys_user
+      <where>
+        <if test="status != null and status != ''">AND status = #{status}</if>
+        <foreach collection="orgIds" item="orgId" index="idx" open="(" separator="," close=")">
+          #{orgId}
+        </foreach>
+        <if test="user.active">AND flag = #{flag,jdbcType=VARCHAR}</if>
+      </where>
+    `);
+    expect(inferred).toEqual({ orgIds: [1, 2], status: "", flag: "", user: "" });
+    expect("orgId" in inferred).toBe(false);
+    expect("idx" in inferred).toBe(false);
+
+    const qr = {
+      columns: [
+        { name: "id", typeName: "BIGINT" },
+        { name: "note", typeName: "VARCHAR" },
+      ],
+      rows: [
+        ["1", 'hello, "world"'],
+        ["2", null],
+      ],
+      affected: null,
+      hasMore: false,
+      elapsedMs: 3,
+    };
+    expect(formatQueryResultAsDelimited(qr, ",")).toBe('id,note\n1,"hello, ""world"""\n2,');
+    expect(formatQueryResultAsDelimited(qr, "\t")).toBe('id\tnote\n1\thello, "world"\n2\t');
   });
 });

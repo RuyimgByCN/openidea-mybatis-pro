@@ -51,11 +51,33 @@ export default function App() {
   const [loading, setLoading] = useState(bridge.isHosted);
   const userSelectedRef = useRef(false);
   const lastTabParamsRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
-  };
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 2800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const openDynamicSql = useCallback((namespace: string, statementId: string) => {
+    userSelectedRef.current = true;
+    setPendingPayload({ namespace, statementId });
+    setActiveTab("dynamicsql");
+    bridge.rememberState({ version: 1, activeTab: "dynamicsql" });
+  }, []);
 
   const applyInit = useCallback((init: InitPayload) => {
     if (init.locale) setLocale(init.locale);
@@ -174,7 +196,15 @@ export default function App() {
           <div style={{ color: "var(--mb-fg-muted)" }}>Loading MyBatis index...</div>
         ) : (
           <>
-            {activeTab === "mappers" && <MappersTab snapshot={snapshot} isZh={zh} onToast={showToast} />}
+            {activeTab === "mappers" && (
+              <MappersTab
+                snapshot={snapshot}
+                isZh={zh}
+                onToast={showToast}
+                onRefresh={refresh}
+                onEvaluateStatement={openDynamicSql}
+              />
+            )}
             {activeTab === "codegen" && (
               <CodeGenTab
                 snapshot={snapshot}
@@ -199,6 +229,7 @@ export default function App() {
                 pendingPayload={pendingPayload}
                 isZh={zh}
                 onToast={showToast}
+                onRefresh={refresh}
               />
             )}
             {activeTab === "aimcp" && <AiMcpTab snapshot={snapshot} isZh={zh} onToast={showToast} />}

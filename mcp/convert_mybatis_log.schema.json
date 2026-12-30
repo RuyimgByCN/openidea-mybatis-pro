@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "description": "Parse MyBatis Preparing/Parameters console logs and restore executable formatted SQL. At most 500 entries are returned (`totalEntries` keeps the real count, `truncated` flags clipping).",
   "properties": {
     "log": {
       "type": "string",

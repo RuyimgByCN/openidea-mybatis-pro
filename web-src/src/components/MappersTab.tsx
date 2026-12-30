@@ -6,10 +6,14 @@ export function MappersTab({
   snapshot,
   isZh,
   onToast,
+  onRefresh,
+  onEvaluateStatement,
 }: {
   snapshot: ProjectSnapshot;
   isZh: boolean;
   onToast: (msg: string) => void;
+  onRefresh?: () => void;
+  onEvaluateStatement?: (namespace: string, statementId: string) => void;
 }) {
   const [filter, setFilter] = useState("");
   const q = filter.trim().toLowerCase();
@@ -44,8 +48,15 @@ export function MappersTab({
       <div className="mb-card">
         <strong>{isZh ? "Mapper 接口与 XML 映射" : "Mapper Interfaces & XML Statements"}</strong>
         {mappers.length === 0 && (
-          <div style={{ color: "var(--mb-fg-muted)" }}>
-            {isZh ? "未索引到 MyBatis Mapper。" : "No MyBatis Mappers indexed yet."}
+          <div className="mb-row" style={{ justifyContent: "space-between" }}>
+            <span style={{ color: "var(--mb-fg-muted)" }}>
+              {isZh ? "未索引到 MyBatis Mapper。" : "No MyBatis Mappers indexed yet."}
+            </span>
+            {onRefresh && (
+              <button className="mb-btn sm" onClick={onRefresh}>
+                {isZh ? "刷新索引" : "Refresh"}
+              </button>
+            )}
           </div>
         )}
         {mappers.map((m) => {
@@ -74,9 +85,19 @@ export function MappersTab({
                         Java
                       </button>
                       {st && xml && (
-                        <button className="mb-btn" onClick={() => openAt(xml.path, st.idRange.start.line, st.idRange.start.character)}>
-                          XML &lt;{st.kind}&gt;
-                        </button>
+                        <>
+                          <button className="mb-btn" onClick={() => openAt(xml.path, st.idRange.start.line, st.idRange.start.character)}>
+                            XML &lt;{st.kind}&gt;
+                          </button>
+                          {onEvaluateStatement && (
+                            <button
+                              className="mb-btn sm"
+                              onClick={() => onEvaluateStatement(xml.namespace, st.id)}
+                            >
+                              {isZh ? "求值 SQL" : "Eval SQL"}
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
