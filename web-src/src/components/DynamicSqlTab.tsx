@@ -395,6 +395,7 @@ export function DynamicSqlTab({
     try {
       await bridge.rpc("openInDbConsole", {
         sourceId: sourceId || undefined,
+        schema: selectedSchema || undefined,
         sql: sqlText,
       });
       onToast(isZh ? "已在 Query Console 打开" : "Opened in Query Console");

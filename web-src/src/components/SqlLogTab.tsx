@@ -222,6 +222,13 @@ export function SqlLogTab({
       setEntries(res.entries);
       clearRowState();
       setSummaryText(formatSummary(res.summary));
+      if (res.entries.length === 0) {
+        onToast(
+          isZh
+            ? '未解析到 SQL：日志需包含 "==> Preparing:" 行（与 "==> Parameters:" 成对出现）'
+            : 'Nothing parsed — the log must contain "==> Preparing:" lines (paired with "==> Parameters:")',
+        );
+      }
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     }
@@ -241,6 +248,13 @@ export function SqlLogTab({
       setEntries(res.entries);
       clearRowState();
       setSummaryText(formatSummary(res.summary));
+      if (res.entries.length === 0) {
+        onToast(
+          isZh
+            ? '未解析到 SQL：剪贴板内容需包含 "==> Preparing:" 行（与 "==> Parameters:" 成对出现）'
+            : 'Nothing parsed — clipboard text must contain "==> Preparing:" lines (paired with "==> Parameters:")',
+        );
+      }
     } catch (e) {
       onToast(e instanceof Error ? e.message : String(e));
     }
@@ -291,6 +305,7 @@ export function SqlLogTab({
     try {
       await bridge.rpc("openInDbConsole", {
         sourceId: sourceId || undefined,
+        schema: selectedSchema || undefined,
         sql,
       });
       onToast(isZh ? "已在 Query Console 打开" : "Opened in Query Console");
