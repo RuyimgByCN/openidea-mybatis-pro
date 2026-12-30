@@ -3,6 +3,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Maximum XML nesting depth the evaluator descends before degrading gracefully. Deeper blocks
+/// are skipped with a warning instead of recursing further — a pathological (agent-supplied or
+/// generated) snippet must never overflow the WASM stack and trap the whole plugin.
+pub const MAX_EVAL_DEPTH: usize = 64;
+
+/// Maximum items a single `<foreach>` renders. Above this the block degrades to the open/close
+/// placeholder with a warning: rendering millions of items (or nested-foreach products) would
+/// blow the host call budget, and a truncated render would produce wrong SQL that could be
+/// EXECUTED via `execute_mybatis_sql`.
+pub const MAX_FOREACH_ITEMS: usize = 1000;
+
+/// Maximum parenthesis nesting depth an OGNL expression may use. Deeper expressions yield `Null`
+/// (the same value any unevaluable expression produces) instead of recursing to a stack overflow.
+pub const MAX_OGNL_PAREN_DEPTH: usize = 100;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OgnlValidation {
@@ -749,13 +764,22 @@ pub fn evaluate_dynamic_sql(
     let mut active_branches = Vec::new();
     let mut dynamic_warnings = Vec::new();
     let expanded = expand_includes(xml_body, xml_mapper, all_xmls, 0);
-    let rendered_template = eval_xml_nodes(&expanded, &mut ctx, &mut active_branches, &mut dynamic_warnings);
+    let mut pre_bound = PreBoundStore::for_input(&expanded, params);
+    let rendered_template = eval_xml_nodes(
+        &expanded,
+        &mut ctx,
+        &mut active_branches,
+        &mut dynamic_warnings,
+        &mut pre_bound,
+        0,
+    );
     let normalized = collapse_whitespace(&rendered_template);
     let collapsed = normalized.replace('\n', " ");
 
     let mut bound_values = Vec::new();
     let ctx_val = Value::Object(ctx);
-    let (parameterized_sql, executable_sql) = bind_mybatis_placeholders(&collapsed, &ctx_val, &mut bound_values);
+    let (parameterized_sql, executable_sql) =
+        bind_mybatis_placeholders(&collapsed, &ctx_val, &mut bound_values, Some(&pre_bound));
     let mut lint_warnings = lint_rendered_sql(&parameterized_sql);
     // Surface binding-time warnings (e.g. missing foreach collection) ahead of SQL-shape lints.
     if !dynamic_warnings.is_empty() {
@@ -837,12 +861,67 @@ fn resolve_sql_fragment(
     None
 }
 
+struct PreBoundEntry {
+    label: Option<String>,
+    param_sql: String,
+    exec_sql: String,
+}
+
+/// Stores already-bound placeholders emitted inside `<foreach>` iterations so the outer
+/// binding pass expands them into `parameterized_sql`, `executable_sql`, and `bound_values`
+/// in one pass without double-binding item values that contain `#{...}` or `${...}`.
+struct PreBoundStore {
+    prefix: String,
+    entries: Vec<PreBoundEntry>,
+}
+
+impl PreBoundStore {
+    fn for_input(expanded: &str, params: &Value) -> Self {
+        let params_text = params.to_string();
+        let mut prefix = "\u{001e}MBPB:".to_owned();
+        while expanded.contains(&prefix) || params_text.contains(&prefix) {
+            prefix.push('_');
+        }
+        Self {
+            prefix,
+            entries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, label: Option<String>, param_sql: String, exec_sql: String) -> String {
+        let idx = self.entries.len();
+        self.entries.push(PreBoundEntry {
+            label,
+            param_sql,
+            exec_sql,
+        });
+        format!("{}{idx}\u{001f}", self.prefix)
+    }
+
+    fn take_at(&self, s: &str) -> Option<(usize, &PreBoundEntry)> {
+        let rest = s.strip_prefix(&self.prefix)?;
+        let end = rest.find('\u{001f}')?;
+        let idx = rest[..end].parse::<usize>().ok()?;
+        let entry = self.entries.get(idx)?;
+        Some((self.prefix.len() + end + 1, entry))
+    }
+}
+
 fn eval_xml_nodes(
     body: &str,
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    pre_bound: &mut PreBoundStore,
+    depth: usize,
 ) -> String {
+    if depth > MAX_EVAL_DEPTH {
+        branches.push(format!("=> max dynamic SQL nesting depth ({MAX_EVAL_DEPTH}) exceeded, block skipped"));
+        warnings.push(format!(
+            "Dynamic SQL nesting deeper than {MAX_EVAL_DEPTH} levels — deeper blocks skipped to avoid a stack overflow"
+        ));
+        return String::new();
+    }
     let mut out = String::new();
     let mut text_buf = String::new();
     let mut pos = 0usize;
@@ -881,32 +960,32 @@ fn eval_xml_nodes(
                             let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
                             branches.push(format!("<if test=\"{test}\"> => {ok}"));
                             if ok && let Some(inner) = inner_opt {
-                                out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings));
+                                out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings, pre_bound, depth + 1));
                             }
                         }
                     }
                     "choose" => {
                         if let Some(inner) = inner_opt {
-                            out.push_str(&eval_choose(&inner, ctx, branches, warnings));
+                            out.push_str(&eval_choose(&inner, ctx, branches, warnings, pre_bound, depth + 1));
                         }
                     }
                     "where" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings, pre_bound, depth + 1);
                             let trimmed = apply_trim(&evaluated, "WHERE ", "", &["AND ", "OR ", "and ", "or "], &[]);
                             out.push_str(&trimmed);
                         }
                     }
                     "set" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings, pre_bound, depth + 1);
                             let trimmed = apply_trim(&evaluated, "SET ", "", &[], &[","]);
                             out.push_str(&trimmed);
                         }
                     }
                     "trim" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings, pre_bound, depth + 1);
                             let prefix = decode_xml_entities(
                                 &extract_attr_simple(&attrs_str, "prefix").unwrap_or_default(),
                             );
@@ -934,13 +1013,12 @@ fn eval_xml_nodes(
                         }
                     }
                     "foreach" => {
-                        if let Some(inner) = inner_opt {
-                            out.push_str(&eval_foreach(&attrs_str, &inner, ctx, branches, warnings));
-                        }
+                        let inner = inner_opt.as_deref().unwrap_or("");
+                        out.push_str(&eval_foreach(&attrs_str, inner, ctx, branches, warnings, pre_bound, depth + 1));
                     }
                     _ => {
                         if let Some(inner) = inner_opt {
-                            out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings));
+                            out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings, pre_bound, depth + 1));
                         }
                     }
                 }
@@ -963,6 +1041,8 @@ fn eval_choose(
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    pre_bound: &mut PreBoundStore,
+    depth: usize,
 ) -> String {
     let mut pos = 0usize;
     while pos < inner.len() {
@@ -981,13 +1061,13 @@ fn eval_choose(
                     let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
                     branches.push(format!("<when test=\"{test}\"> => {ok}"));
                     if ok && let Some(b) = body_opt {
-                        return eval_xml_nodes(&b, ctx, branches, warnings);
+                        return eval_xml_nodes(&b, ctx, branches, warnings, pre_bound, depth + 1);
                     }
                 } else if tag == "otherwise"
                     && let Some(b) = body_opt
                 {
                     branches.push("<otherwise> => true".into());
-                    return eval_xml_nodes(&b, ctx, branches, warnings);
+                    return eval_xml_nodes(&b, ctx, branches, warnings, pre_bound, depth + 1);
                 }
                 pos = next;
                 continue;
@@ -1004,6 +1084,8 @@ fn eval_foreach(
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    pre_bound: &mut PreBoundStore,
+    depth: usize,
 ) -> String {
     let coll_expr = extract_attr_simple(attrs, "collection").unwrap_or_default();
     let item_var = extract_attr_simple(attrs, "item").unwrap_or_else(|| "item".into());
@@ -1016,12 +1098,17 @@ fn eval_foreach(
     // surrounding SQL keeps a dangling `IN` with no right-hand operand. Real MyBatis applies
     // open/close even with zero items, so an empty collection renders `()` here too.
     let render_empty = format!("{open}{close}");
+    let placeholder_desc = if render_empty.is_empty() {
+        "rendered empty placeholder".to_owned()
+    } else {
+        format!("rendered empty {render_empty} placeholder")
+    };
 
     if coll_expr.trim().is_empty() {
         branches.push("<foreach> => missing `collection` attribute".into());
-        warnings.push(
-            "Foreach tag has no `collection` attribute; rendered empty () placeholder".into(),
-        );
+        warnings.push(format!(
+            "Foreach tag has no `collection` attribute; {placeholder_desc}"
+        ));
         return render_empty;
     }
 
@@ -1041,7 +1128,7 @@ fn eval_foreach(
                 "<foreach collection=\"{coll_expr}\"> => collection not found in parameters"
             ));
             warnings.push(format!(
-                "Foreach collection `{coll_expr}` was not found in the parameters (evaluates to null); rendered empty () placeholder — real MyBatis would fail binding"
+                "Foreach collection `{coll_expr}` was not found in the parameters (evaluates to null); {placeholder_desc} — real MyBatis would fail binding"
             ));
             return render_empty;
         }
@@ -1051,7 +1138,7 @@ fn eval_foreach(
                 json_type_name(&other)
             ));
             warnings.push(format!(
-                "Foreach collection `{coll_expr}` is not an array/map (got {}); rendered empty () placeholder — real MyBatis would fail binding",
+                "Foreach collection `{coll_expr}` is not an array/map (got {}); {placeholder_desc} — real MyBatis would fail binding",
                 json_type_name(&other)
             ));
             return render_empty;
@@ -1059,6 +1146,17 @@ fn eval_foreach(
     };
     if items.is_empty() {
         branches.push(format!("<foreach collection=\"{coll_expr}\"> => 0 items"));
+        return render_empty;
+    }
+    if items.len() > MAX_FOREACH_ITEMS {
+        branches.push(format!(
+            "<foreach collection=\"{coll_expr}\"> => {} items (over the {MAX_FOREACH_ITEMS}-item render limit, not rendered)",
+            items.len()
+        ));
+        warnings.push(format!(
+            "Foreach collection `{coll_expr}` has {} items, above the {MAX_FOREACH_ITEMS}-item render limit; {placeholder_desc} to keep evaluation bounded — narrow the parameter before executing",
+            items.len()
+        ));
         return render_empty;
     }
     branches.push(format!(
@@ -1073,10 +1171,11 @@ fn eval_foreach(
     for (idx_val, item_val) in items {
         ctx.insert(item_var.clone(), item_val);
         ctx.insert(index_var.clone(), idx_val);
-        let part = eval_xml_nodes(inner, ctx, branches, warnings);
-        let mut dummy = Vec::new();
-        let (_, bound_part) = bind_mybatis_placeholders(part.trim(), &Value::Object(ctx.clone()), &mut dummy);
-        rendered_items.push(bound_part);
+        let part = eval_xml_nodes(inner, ctx, branches, warnings, pre_bound, depth + 1);
+        let bound_part = prebind_foreach_placeholders(part.trim(), &Value::Object(ctx.clone()), pre_bound);
+        if !bound_part.is_empty() {
+            rendered_items.push(bound_part);
+        }
     }
 
     match prev_item {
@@ -1097,6 +1196,42 @@ fn eval_foreach(
     }
 
     format!("{open}{}{close}", rendered_items.join(&sep))
+}
+
+fn prebind_foreach_placeholders(sql: &str, ctx: &Value, pre_bound: &mut PreBoundStore) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while i < sql.len() {
+        if sql[i..].starts_with("#{")
+            && let Some(end) = sql[i + 2..].find('}')
+        {
+            let inner = sql[i + 2..i + 2 + end].trim();
+            let expr = inner.split(',').next().unwrap_or(inner).trim();
+            let val = resolve_ctx_path(ctx, expr);
+            let lit = format_sql_literal(&val);
+            out.push_str(&pre_bound.push(Some(format!("{expr} = {lit}")), "?".into(), lit));
+            i += 2 + end + 1;
+            continue;
+        }
+        if sql[i..].starts_with("${")
+            && let Some(end) = sql[i + 2..].find('}')
+        {
+            let expr = sql[i + 2..i + 2 + end].trim();
+            let val = resolve_ctx_path(ctx, expr);
+            let raw = match &val {
+                Value::Null => String::new(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push_str(&pre_bound.push(None, raw.clone(), raw));
+            i += 2 + end + 1;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Returns the serde_json type name of a value, used in foreach binding diagnostics.
@@ -1156,11 +1291,23 @@ fn bind_mybatis_placeholders(
     sql: &str,
     ctx: &Value,
     bound_values: &mut Vec<String>,
+    pre_bound: Option<&PreBoundStore>,
 ) -> (String, String) {
     let mut param_sql = String::with_capacity(sql.len());
     let mut exec_sql = String::with_capacity(sql.len() + 32);
     let mut i = 0usize;
     while i < sql.len() {
+        if let Some(store) = pre_bound
+            && let Some((consumed, entry)) = store.take_at(&sql[i..])
+        {
+            if let Some(label) = &entry.label {
+                bound_values.push(label.clone());
+            }
+            param_sql.push_str(&entry.param_sql);
+            exec_sql.push_str(&entry.exec_sql);
+            i += consumed;
+            continue;
+        }
         if sql[i..].starts_with("#{")
             && let Some(end) = sql[i + 2..].find('}')
         {
@@ -1332,13 +1479,54 @@ pub fn lint_rendered_sql(sql: &str) -> Vec<String> {
     if upper.ends_with(" WHERE") || upper.ends_with(" SET") {
         warnings.push("SQL ends with dangling WHERE or SET keyword".into());
     }
-    if upper.contains("IN ()") {
+    if contains_empty_in_clause(&upper) {
         warnings.push("Empty IN () clause detected (guard <foreach> with non-empty check)".into());
     }
     if upper.contains(", WHERE") || upper.contains(",\nWHERE") {
         warnings.push("Trailing comma before WHERE (consider wrapping in <set>)".into());
     }
     warnings
+}
+
+/// Detects an empty `IN ()` / `IN()` / `IN (  )` SQL clause outside single-quoted literals and
+/// on a word boundary so identifiers/keywords like `MIN ()` or `JOIN ()` do not false-positive.
+fn contains_empty_in_clause(upper: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'I' && i + 1 < bytes.len() && bytes[i + 1] == b'N' {
+            let prev_is_word =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_word {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b')' {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -1474,16 +1662,57 @@ fn read_xml_element(text: &str, start: usize) -> Option<(String, String, Option<
 }
 
 fn extract_attr_simple(attrs: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=");
-    let pos = attrs.find(&needle)?;
-    let rest = attrs[pos + needle.len()..].trim_start();
-    let q = rest.chars().next()?;
-    if q != '"' && q != '\'' {
-        return None;
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || bytes[i] == b'_'
+                || bytes[i] == b'-'
+                || bytes[i] == b':')
+        {
+            i += 1;
+        }
+        if i == k_start {
+            i += 1;
+            continue;
+        }
+        let k_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&q) = bytes.get(i) else {
+            return None;
+        };
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        i += 1;
+        let v_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if &bytes[k_start..k_end] == name_bytes {
+            return Some(attrs[v_start..i].to_owned());
+        }
+        i += 1;
     }
-    let inner = &rest[1..];
-    let end = inner.find(q)?;
-    Some(inner[..end].to_owned())
+    None
 }
 
 // --- OGNL Expression Evaluator ---
@@ -1515,6 +1744,40 @@ enum Tok {
 fn tokenize_ognl(s: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
+    // Iterative parenthesis-depth pre-check: expressions nested deeper than MAX_OGNL_PAREN_DEPTH
+    // would recurse the parser once per level, so bail out early and evaluate to Null (the same
+    // value any unevaluable expression yields) instead of overflowing the stack.
+    let mut paren_scan = 0i32;
+    let mut quoted = false;
+    let mut quote_byte = 0u8;
+    let mut scan = 0usize;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if quoted {
+            if b == b'\\' && scan + 1 < bytes.len() {
+                scan += 2;
+                continue;
+            }
+            if b == quote_byte {
+                quoted = false;
+            }
+            scan += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quoted = true;
+                quote_byte = b;
+            }
+            b'(' => paren_scan += 1,
+            b')' => paren_scan -= 1,
+            _ => {}
+        }
+        if paren_scan > MAX_OGNL_PAREN_DEPTH as i32 {
+            return Vec::new();
+        }
+        scan += 1;
+    }
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -2279,6 +2542,97 @@ mod tests {
     }
 
     #[test]
+    fn deep_xml_nesting_degrades_with_warning_instead_of_overflow() {
+        // 200 levels of nested <if test="true"> — far beyond MAX_EVAL_DEPTH (64). The evaluator
+        // must degrade with a warning instead of overflowing the WASM stack (issue #6 family).
+        let mut xml = String::from("SELECT 1 AS base FROM t");
+        for _ in 0..200 {
+            xml.push_str(r#"<if test="true"><if test="false"></if>"#);
+        }
+        for _ in 0..200 {
+            xml.push_str("</if>");
+        }
+        let res = evaluate_dynamic_sql(&xml, &json!({}), None, &[]);
+        assert!(
+            res.executable_sql.contains("SELECT 1 AS base"),
+            "outer SQL must still render, got: {}",
+            res.executable_sql
+        );
+        assert!(
+            res.lint_warnings
+                .iter()
+                .any(|w| w.contains("nesting deeper than")),
+            "expected a max-depth warning, got: {:?}",
+            res.lint_warnings
+        );
+    }
+
+    #[test]
+    fn deeply_nested_ognl_parens_evaluate_falsy_without_overflow() {
+        // 500 nested parens exceed MAX_OGNL_PAREN_DEPTH (100); the tokenizer bails out and the
+        // expression evaluates falsy instead of recursing to a stack overflow.
+        let mut test = String::new();
+        for _ in 0..500 {
+            test.push('(');
+        }
+        test.push_str("status != null");
+        for _ in 0..500 {
+            test.push(')');
+        }
+        let xml = format!(r#"SELECT 1 FROM t <if test="{test}">WHERE 1=1</if>"#);
+        let res = evaluate_dynamic_sql(&xml, &json!({ "status": "A" }), None, &[]);
+        assert!(
+            !res.executable_sql.contains("WHERE 1=1"),
+            "unparsable expression must evaluate falsy, got: {}",
+            res.executable_sql
+        );
+    }
+
+    #[test]
+    fn normal_ognl_paren_depth_still_evaluates() {
+        // Just below the limit: a legitimately deep-but-fine expression must keep working.
+        let mut test = String::new();
+        for _ in 0..90 {
+            test.push('(');
+        }
+        test.push_str("status != null");
+        for _ in 0..90 {
+            test.push(')');
+        }
+        let xml = format!(r#"SELECT 1 FROM t <if test="{test}">WHERE 1=1</if>"#);
+        let res = evaluate_dynamic_sql(&xml, &json!({ "status": "A" }), None, &[]);
+        assert!(
+            res.executable_sql.contains("WHERE 1=1"),
+            "expressions within the depth limit must evaluate normally, got: {}",
+            res.executable_sql
+        );
+    }
+
+    #[test]
+    fn foreach_over_render_limit_degrades_to_placeholder() {
+        let ids: Vec<u32> = (0..1500).collect();
+        let xml = r#"SELECT id FROM t WHERE id IN <foreach item="id" collection="ids" open="(" separator="," close=")">#{id}</foreach>"#;
+        let res = evaluate_dynamic_sql(&xml, &json!({ "ids": ids }), None, &[]);
+        assert!(
+            res.executable_sql.contains("id IN ()"),
+            "over-limit foreach must render the empty placeholder, got: {}",
+            res.executable_sql
+        );
+        assert!(
+            !res.executable_sql.contains("1499"),
+            "no truncated item values may leak into the SQL, got: {}",
+            res.executable_sql
+        );
+        assert!(
+            res.lint_warnings
+                .iter()
+                .any(|w| w.contains("1000-item render limit")),
+            "expected an over-limit warning, got: {:?}",
+            res.lint_warnings
+        );
+    }
+
+    #[test]
     fn missing_collection_attribute_warns() {
         let xml = r#"
         SELECT id FROM sys_user WHERE id IN
@@ -2295,6 +2649,93 @@ mod tests {
             "expected a missing-collection-attribute warning, got: {:?}",
             res.lint_warnings
         );
+    }
+
+    #[test]
+    fn foreach_does_not_double_bind_item_placeholders_and_keeps_param_sql() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE name IN
+        <foreach item="name" collection="names" open="(" separator="," close=")">
+            #{name}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(
+            xml,
+            &json!({ "names": ["#{secret}", "${raw}", "bob"], "secret": "LEAK", "raw": "BAD" }),
+            None,
+            &[],
+        );
+        assert_eq!(res.parameterized_sql, "SELECT id FROM sys_user WHERE name IN (?,?,?)");
+        assert_eq!(
+            res.executable_sql,
+            "SELECT id FROM sys_user WHERE name IN ('#{secret}','${raw}','bob')"
+        );
+        assert_eq!(
+            res.bound_values,
+            vec!["name = '#{secret}'", "name = '${raw}'", "name = 'bob'"]
+        );
+    }
+
+    #[test]
+    fn foreach_skips_empty_conditional_items_and_handles_self_closing() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE id IN
+        <foreach item="id" collection="ids" open="(" separator="," close=")">
+            <if test="id != null">#{id}</if>
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({ "ids": [null, 2, null, 4] }), None, &[]);
+        assert!(res.executable_sql.contains("id IN (2,4)"), "got: {}", res.executable_sql);
+        assert!(res.parameterized_sql.contains("id IN (?,?)"), "got: {}", res.parameterized_sql);
+
+        let all_null = evaluate_dynamic_sql(xml, &json!({ "ids": [null, null] }), None, &[]);
+        assert!(all_null.executable_sql.contains("id IN ()"));
+        assert!(all_null.lint_warnings.iter().any(|w| w.contains("IN ()")));
+
+        let self_closing = r#"SELECT id FROM sys_user WHERE id IN <foreach collection="ids" open="(" close=")"/>"#;
+        let sc_res = evaluate_dynamic_sql(self_closing, &json!({}), None, &[]);
+        assert!(sc_res.executable_sql.contains("id IN ()"));
+        assert!(sc_res.lint_warnings.iter().any(|w| w.contains("`ids`")));
+    }
+
+    #[test]
+    fn foreach_attr_parsing_ignores_substrings_and_handles_whitespace() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE id IN
+        <foreach my_collection="wrong" note="open=WRONG" collection = "ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({ "ids": [7, 8] }), None, &[]);
+        assert!(res.executable_sql.contains("id IN (7,8)"), "got: {}", res.executable_sql);
+        assert!(res.lint_warnings.is_empty(), "unexpected warnings: {:?}", res.lint_warnings);
+    }
+
+    #[test]
+    fn foreach_empty_open_close_warning_omits_fake_parens() {
+        let xml = r#"
+        INSERT INTO sys_user(name) VALUES
+        <foreach item="u" collection="users" separator=",">(#{u})</foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({}), None, &[]);
+        let warn = res
+            .lint_warnings
+            .iter()
+            .find(|w| w.contains("`users`"))
+            .expect("expected warning naming `users`");
+        assert!(
+            warn.contains("rendered empty placeholder"),
+            "unexpected warning wording: {warn}"
+        );
+        assert!(!warn.contains("empty () placeholder"), "unexpected `()` in: {warn}");
+    }
+
+    #[test]
+    fn lint_empty_in_clause_handles_spacing_and_word_boundaries() {
+        assert!(!lint_rendered_sql("SELECT id FROM sys_user WHERE id IN()").is_empty());
+        assert!(!lint_rendered_sql("SELECT id FROM sys_user WHERE id IN (   )").is_empty());
+        assert!(lint_rendered_sql("SELECT MIN () FROM sys_user").is_empty());
+        assert!(lint_rendered_sql("SELECT 'IN ()' FROM sys_user").is_empty());
     }
 
     #[test]

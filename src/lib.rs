@@ -1552,6 +1552,7 @@ impl MyBatisPlugin {
                 let mut val = serde_json::to_value(result).unwrap_or(Value::Null);
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("executedSql".into(), json!(final_sql));
+                    obj.insert("sourceId".into(), json!(source_id));
                 }
                 Ok(val)
             }
@@ -3067,7 +3068,7 @@ impl Views for MyBatisPlugin {
                     let reply = match self.handle_rpc(method, &params, ctx) {
                         Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
                         Err(e) => {
-                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e}") })
                         }
                     };
                     let _ = host::post_view_message(VIEW_ID, &reply.to_string());
@@ -3141,7 +3142,7 @@ impl Views for MyBatisPlugin {
                     let reply = match self.handle_rpc(method, &params, ctx) {
                         Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
                         Err(e) => {
-                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e:?}") })
+                            json!({ "op": "rpc-result", "id": id, "ok": false, "error": format!("{e}") })
                         }
                     };
                     let _ = host::post_tab_message(VIEW_WEB_TAB, &tm.key, &reply.to_string());
@@ -5787,7 +5788,10 @@ mod tests {
             json!({ "sourceId": "pg:main", "sql": "SELECT 1" }),
         )
         .unwrap_err();
-        assert!(denied.contains("Denied"), "expected Denied without database.query: {denied}");
+        assert!(
+            denied.contains("permission denied") && denied.contains("database.query"),
+            "expected permission denied without database.query: {denied}"
+        );
         let mcp_denied = plugin
             .call(
                 "execute_mybatis_sql",
@@ -7967,5 +7971,124 @@ public interface BillControlLogService extends IService<BillControlLog> {}
             .handle_rpc("pollAgentLogs", &serde_json::json!({}), &inv)
             .unwrap();
         assert!(polled_after["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_namespace_suffix_ambiguity_lists_candidates_and_exact_match_wins() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        // A second mapper XML whose namespace shares the same simple-name suffix.
+        mock.add_file(
+            "/project/src/main/resources/mapper/OtherSysUserMapper.xml",
+            &SAMPLE_XML.replace(
+                "com.example.mapper.SysUserMapper",
+                "com.other.module.SysUserMapper",
+            ),
+        );
+        // A third mapper with a unique simple-name suffix (backwards-compat path).
+        mock.add_file(
+            "/project/src/main/resources/mapper/BillingMapper.xml",
+            &SAMPLE_XML.replace(
+                "com.example.mapper.SysUserMapper",
+                "com.example.mapper.BillingMapper",
+            ),
+        );
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+
+        // 1. Short-name lookup is ambiguous now: it must FAIL with both candidates instead of
+        //    silently evaluating (and potentially executing) the first match's SQL.
+        let err = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"SysUserMapper","statementId":"selectByStatus"}"#,
+                &inv,
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "expected ambiguity error: {msg}");
+        assert!(msg.contains("com.example.mapper.SysUserMapper"), "{msg}");
+        assert!(msg.contains("com.other.module.SysUserMapper"), "{msg}");
+
+        // 2. The fully qualified namespace keeps working.
+        let ok = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"com.example.mapper.SysUserMapper","statementId":"selectByStatus","params":{"status":"ACTIVE"}}"#,
+                &inv,
+            )
+            .unwrap();
+        assert!(ok.contains("selectByStatus") || ok.contains("executableSql"), "{ok}");
+
+        // 3. A unique suffix still resolves (backwards compatibility).
+        let unique = plugin
+            .call(
+                "run_mybatis_sql",
+                r#"{"namespace":"BillingMapper","statementId":"selectByStatus"}"#,
+                &inv,
+            )
+            .unwrap();
+        assert!(unique.contains("executableSql"), "{unique}");
+        // 4. The ambiguous short name must also fail for execution, not only evaluation.
+        let exec_err = plugin
+            .call(
+                "execute_mybatis_sql",
+                r#"{"namespace":"SysUserMapper","statementId":"selectByStatus","params":{"status":"ACTIVE"},"sourceId":"mysql:dev"}"#,
+                &inv,
+            )
+            .unwrap_err();
+        assert!(exec_err.to_string().contains("ambiguous"), "{exec_err}");
+    }
+
+    #[test]
+    fn mcp_convert_mybatis_log_caps_entries_and_reports_truncation() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        let mut log = String::new();
+        for i in 0..501 {
+            log.push_str(&format!(
+                "==>  Preparing: SELECT id FROM sys_user WHERE id = ?\n==> Parameters: {i}(Integer)\n"
+            ));
+        }
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let raw = plugin
+            .call(
+                "convert_mybatis_log",
+                &serde_json::json!({ "log": log }).to_string(),
+                &inv,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["totalEntries"], 501);
+        assert_eq!(res["returned"], 500);
+        assert_eq!(res["truncated"], true);
+        assert_eq!(res["entries"].as_array().unwrap().len(), 500);
+    }
+
+    #[test]
+    fn mcp_mock_data_row_count_is_clamped() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_mybatis_project(&mock);
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let raw = plugin
+            .call(
+                "generate_mybatis_code",
+                r#"{"mode":"mock_data","table":"sys_user","rowCount":100000}"#,
+                &inv,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&raw).unwrap();
+        let sql = res["sql"].as_str().unwrap();
+        let inserts = sql.matches("INSERT INTO").count()
+            + sql.matches("insert into").count();
+        assert!(
+            (1..=500).contains(&inserts),
+            "rowCount must be clamped to 1..=500, got {inserts} inserts"
+        );
     }
 }

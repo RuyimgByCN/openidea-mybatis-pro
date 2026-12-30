@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "description": "Run static MyBatis inspections on one mapper/XML file or the whole project. At most 500 issues are returned (`total` keeps the real count, `truncated` flags clipping) — validate single paths for complete results.",
   "properties": {
     "path": {
       "type": "string",

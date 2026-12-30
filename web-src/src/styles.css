@@ -190,10 +190,19 @@ html, body, #root {
 }
 
 .mb-btn:hover { border-color: var(--mb-accent-blue); }
+.mb-btn:disabled, .mb-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .mb-btn.primary {
   background: var(--mb-bg-button-primary);
   border-color: var(--mb-bg-button-primary);
   color: var(--mb-fg-button-primary);
+}
+.mb-btn.sm {
+  min-height: var(--mb-h-control);
+  padding: 2px 7px;
+  font-size: 11px;
 }
 
 .mb-input, .mb-select, .mb-textarea {
@@ -205,6 +214,43 @@ html, body, #root {
   padding: 4px 8px;
   font-family: var(--mb-font-ui);
   font-size: 12px;
+  max-width: 100%;
+}
+
+.mb-select-flex {
+  flex: 1 1 150px;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.mb-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mb-fg-muted);
+}
+
+.mb-details {
+  border: 1px solid var(--mb-border);
+  border-radius: 4px;
+  background: var(--mb-bg);
+  padding: 4px 8px;
+}
+
+.mb-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mb-fg-muted);
+  user-select: none;
+  padding: 2px 0;
+}
+
+.mb-details > summary:hover {
+  color: var(--mb-fg-strong);
+}
+
+.mb-details[open] > summary {
+  margin-bottom: 6px;
 }
 
 .mb-textarea.drag-active {
@@ -314,6 +360,13 @@ html, body, #root {
   font-style: italic;
 }
 
+.mb-row-num {
+  color: var(--mb-fg-faint);
+  text-align: right !important;
+  user-select: none;
+  width: 1%;
+}
+
 .mb-error-box {
   padding: 6px 8px;
   border-radius: 4px;
@@ -322,4 +375,42 @@ html, body, #root {
   color: var(--mb-danger);
   font-size: 12px;
   white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mb-error-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.mb-warn-box {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--mb-warning);
+  background: rgba(224, 168, 75, 0.1);
+  color: var(--mb-warning);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.mb-warn-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mb-hint-warn {
+  font-size: 11px;
+  color: var(--mb-warning);
 }

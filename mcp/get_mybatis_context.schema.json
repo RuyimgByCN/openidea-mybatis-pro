@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "description": "Inspect project MyBatis mappers, XML statements, entities, DDL tables, and configuration. Each response list (mappers / xmlMappers / tables / entities) is capped at 500 items; the `truncated` object reports how many entries were dropped per list — narrow with `mapper` / `table` / `entity` filters for full coverage of big projects.",
   "properties": {
     "mapper": {
       "type": "string",
