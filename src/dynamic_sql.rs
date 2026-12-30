@@ -747,15 +747,22 @@ pub fn evaluate_dynamic_sql(
         _ => serde_json::Map::new(),
     };
     let mut active_branches = Vec::new();
+    let mut dynamic_warnings = Vec::new();
     let expanded = expand_includes(xml_body, xml_mapper, all_xmls, 0);
-    let rendered_template = eval_xml_nodes(&expanded, &mut ctx, &mut active_branches);
+    let rendered_template = eval_xml_nodes(&expanded, &mut ctx, &mut active_branches, &mut dynamic_warnings);
     let normalized = collapse_whitespace(&rendered_template);
     let collapsed = normalized.replace('\n', " ");
 
     let mut bound_values = Vec::new();
     let ctx_val = Value::Object(ctx);
     let (parameterized_sql, executable_sql) = bind_mybatis_placeholders(&collapsed, &ctx_val, &mut bound_values);
-    let lint_warnings = lint_rendered_sql(&parameterized_sql);
+    let mut lint_warnings = lint_rendered_sql(&parameterized_sql);
+    // Surface binding-time warnings (e.g. missing foreach collection) ahead of SQL-shape lints.
+    if !dynamic_warnings.is_empty() {
+        let mut merged = dynamic_warnings;
+        merged.extend(lint_warnings);
+        lint_warnings = merged;
+    }
 
     DynamicSqlResult {
         parameterized_sql,
@@ -834,6 +841,7 @@ fn eval_xml_nodes(
     body: &str,
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
+    warnings: &mut Vec<String>,
 ) -> String {
     let mut out = String::new();
     let mut text_buf = String::new();
@@ -873,32 +881,32 @@ fn eval_xml_nodes(
                             let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
                             branches.push(format!("<if test=\"{test}\"> => {ok}"));
                             if ok && let Some(inner) = inner_opt {
-                                out.push_str(&eval_xml_nodes(&inner, ctx, branches));
+                                out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings));
                             }
                         }
                     }
                     "choose" => {
                         if let Some(inner) = inner_opt {
-                            out.push_str(&eval_choose(&inner, ctx, branches));
+                            out.push_str(&eval_choose(&inner, ctx, branches, warnings));
                         }
                     }
                     "where" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
                             let trimmed = apply_trim(&evaluated, "WHERE ", "", &["AND ", "OR ", "and ", "or "], &[]);
                             out.push_str(&trimmed);
                         }
                     }
                     "set" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
                             let trimmed = apply_trim(&evaluated, "SET ", "", &[], &[","]);
                             out.push_str(&trimmed);
                         }
                     }
                     "trim" => {
                         if let Some(inner) = inner_opt {
-                            let evaluated = eval_xml_nodes(&inner, ctx, branches);
+                            let evaluated = eval_xml_nodes(&inner, ctx, branches, warnings);
                             let prefix = decode_xml_entities(
                                 &extract_attr_simple(&attrs_str, "prefix").unwrap_or_default(),
                             );
@@ -927,12 +935,12 @@ fn eval_xml_nodes(
                     }
                     "foreach" => {
                         if let Some(inner) = inner_opt {
-                            out.push_str(&eval_foreach(&attrs_str, &inner, ctx, branches));
+                            out.push_str(&eval_foreach(&attrs_str, &inner, ctx, branches, warnings));
                         }
                     }
                     _ => {
                         if let Some(inner) = inner_opt {
-                            out.push_str(&eval_xml_nodes(&inner, ctx, branches));
+                            out.push_str(&eval_xml_nodes(&inner, ctx, branches, warnings));
                         }
                     }
                 }
@@ -954,6 +962,7 @@ fn eval_choose(
     inner: &str,
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
+    warnings: &mut Vec<String>,
 ) -> String {
     let mut pos = 0usize;
     while pos < inner.len() {
@@ -972,13 +981,13 @@ fn eval_choose(
                     let ok = eval_ognl_bool(&test, &Value::Object(ctx.clone()));
                     branches.push(format!("<when test=\"{test}\"> => {ok}"));
                     if ok && let Some(b) = body_opt {
-                        return eval_xml_nodes(&b, ctx, branches);
+                        return eval_xml_nodes(&b, ctx, branches, warnings);
                     }
                 } else if tag == "otherwise"
                     && let Some(b) = body_opt
                 {
                     branches.push("<otherwise> => true".into());
-                    return eval_xml_nodes(&b, ctx, branches);
+                    return eval_xml_nodes(&b, ctx, branches, warnings);
                 }
                 pos = next;
                 continue;
@@ -994,6 +1003,7 @@ fn eval_foreach(
     inner: &str,
     ctx: &mut serde_json::Map<String, Value>,
     branches: &mut Vec<String>,
+    warnings: &mut Vec<String>,
 ) -> String {
     let coll_expr = extract_attr_simple(attrs, "collection").unwrap_or_default();
     let item_var = extract_attr_simple(attrs, "item").unwrap_or_else(|| "item".into());
@@ -1002,19 +1012,54 @@ fn eval_foreach(
     let close = decode_xml_entities(&extract_attr_simple(attrs, "close").unwrap_or_default());
     let sep = decode_xml_entities(&extract_attr_simple(attrs, "separator").unwrap_or_default());
 
+    // A foreach whose body yields nothing must still render open/close (e.g. `()`), otherwise the
+    // surrounding SQL keeps a dangling `IN` with no right-hand operand. Real MyBatis applies
+    // open/close even with zero items, so an empty collection renders `()` here too.
+    let render_empty = format!("{open}{close}");
+
+    if coll_expr.trim().is_empty() {
+        branches.push("<foreach> => missing `collection` attribute".into());
+        warnings.push(
+            "Foreach tag has no `collection` attribute; rendered empty () placeholder".into(),
+        );
+        return render_empty;
+    }
+
     let coll_val = eval_ognl(&coll_expr, &Value::Object(ctx.clone()));
-    let items: Vec<(String, Value)> = match coll_val {
+    let items: Vec<(Value, Value)> = match coll_val {
         Value::Array(arr) => arr
             .into_iter()
             .enumerate()
-            .map(|(i, v)| (i.to_string(), v))
+            .map(|(i, v)| (Value::Number(serde_json::Number::from(i)), v))
             .collect(),
-        Value::Object(map) => map.into_iter().collect(),
-        _ => Vec::new(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(k, v)| (Value::String(k), v))
+            .collect(),
+        Value::Null => {
+            branches.push(format!(
+                "<foreach collection=\"{coll_expr}\"> => collection not found in parameters"
+            ));
+            warnings.push(format!(
+                "Foreach collection `{coll_expr}` was not found in the parameters (evaluates to null); rendered empty () placeholder — real MyBatis would fail binding"
+            ));
+            return render_empty;
+        }
+        other => {
+            branches.push(format!(
+                "<foreach collection=\"{coll_expr}\"> => not a collection ({})",
+                json_type_name(&other)
+            ));
+            warnings.push(format!(
+                "Foreach collection `{coll_expr}` is not an array/map (got {}); rendered empty () placeholder — real MyBatis would fail binding",
+                json_type_name(&other)
+            ));
+            return render_empty;
+        }
     };
     if items.is_empty() {
         branches.push(format!("<foreach collection=\"{coll_expr}\"> => 0 items"));
-        return String::new();
+        return render_empty;
     }
     branches.push(format!(
         "<foreach collection=\"{coll_expr}\"> => {} items",
@@ -1025,10 +1070,10 @@ fn eval_foreach(
     let prev_index = ctx.get(&index_var).cloned();
 
     let mut rendered_items = Vec::new();
-    for (idx_key, item_val) in items {
+    for (idx_val, item_val) in items {
         ctx.insert(item_var.clone(), item_val);
-        ctx.insert(index_var.clone(), Value::String(idx_key));
-        let part = eval_xml_nodes(inner, ctx, branches);
+        ctx.insert(index_var.clone(), idx_val);
+        let part = eval_xml_nodes(inner, ctx, branches, warnings);
         let mut dummy = Vec::new();
         let (_, bound_part) = bind_mybatis_placeholders(part.trim(), &Value::Object(ctx.clone()), &mut dummy);
         rendered_items.push(bound_part);
@@ -1052,6 +1097,18 @@ fn eval_foreach(
     }
 
     format!("{open}{}{close}", rendered_items.join(&sep))
+}
+
+/// Returns the serde_json type name of a value, used in foreach binding diagnostics.
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn apply_trim(
@@ -2120,6 +2177,124 @@ mod tests {
         assert!(res.executable_sql.contains("WHERE status = 'ACTIVE'"));
         assert!(res.executable_sql.contains("AND id IN (1,2,3)"));
         assert!(res.lint_warnings.is_empty());
+    }
+
+    #[test]
+    fn missing_foreach_collection_keeps_sql_structure_and_warns() {
+        // Issue #9: params carry `ids` but the statement's foreach reads `orgIds` — the block
+        // used to be dropped entirely, leaving a dangling `IN` with no right-hand operand.
+        let xml = r#"
+        SELECT boo.org_id FROM baf_org_organization boo
+        WHERE boo.org_id IN
+        <foreach item="id" collection="orgIds" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(
+            xml,
+            &json!({ "status": "ACTIVE", "ids": [1, 2, 3] }),
+            None,
+            &[],
+        );
+        assert!(
+            res.executable_sql.contains("WHERE boo.org_id IN ()"),
+            "expected intact `IN ()`, got: {}",
+            res.executable_sql
+        );
+        assert!(
+            res.parameterized_sql.contains("WHERE boo.org_id IN ()"),
+            "parameterized SQL must keep the `()` placeholder too"
+        );
+        assert!(
+            res.lint_warnings.iter().any(|w| w.contains("orgIds")),
+            "expected a warning naming `orgIds`, got: {:?}",
+            res.lint_warnings
+        );
+        assert!(
+            res.active_branches
+                .iter()
+                .any(|b| b.contains("orgIds") && b.contains("not found")),
+            "expected a branch entry marking the collection as not found, got: {:?}",
+            res.active_branches
+        );
+    }
+
+    #[test]
+    fn empty_foreach_collection_renders_open_close_like_mybatis() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE id IN
+        <foreach item="id" collection="ids" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({ "ids": [] }), None, &[]);
+        assert!(
+            res.executable_sql.contains("id IN ()"),
+            "real MyBatis applies open/close even with zero items, got: {}",
+            res.executable_sql
+        );
+        assert!(res.lint_warnings.iter().any(|w| w.contains("IN ()")));
+        assert!(!res.lint_warnings.iter().any(|w| w.contains("not found")));
+    }
+
+    #[test]
+    fn non_collection_foreach_param_warns_with_type() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE id IN
+        <foreach item="id" collection="ids" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({ "ids": "1,2,3" }), None, &[]);
+        assert!(res.executable_sql.contains("id IN ()"));
+        assert!(
+            res.lint_warnings
+                .iter()
+                .any(|w| w.contains("`ids`") && w.contains("string")),
+            "expected a type-mismatch warning naming `ids` as string, got: {:?}",
+            res.lint_warnings
+        );
+    }
+
+    #[test]
+    fn foreach_index_binds_as_number_for_arrays() {
+        let xml = r#"
+        SELECT * FROM sys_user
+        <foreach item="u" index="i" collection="users" open="" separator=" UNION ALL " close="">
+            SELECT #{i} AS idx, #{u} AS name
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(
+            xml,
+            &json!({ "users": ["alice", "bob"] }),
+            None,
+            &[],
+        );
+        assert!(
+            res.executable_sql.contains("SELECT 0 AS idx, 'alice' AS name"),
+            "array index must bind unquoted like MyBatis Integer, got: {}",
+            res.executable_sql
+        );
+        assert!(res.executable_sql.contains("SELECT 1 AS idx, 'bob' AS name"));
+    }
+
+    #[test]
+    fn missing_collection_attribute_warns() {
+        let xml = r#"
+        SELECT id FROM sys_user WHERE id IN
+        <foreach item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        "#;
+        let res = evaluate_dynamic_sql(xml, &json!({}), None, &[]);
+        assert!(res.executable_sql.contains("id IN ()"));
+        assert!(
+            res.lint_warnings
+                .iter()
+                .any(|w| w.contains("no `collection` attribute")),
+            "expected a missing-collection-attribute warning, got: {:?}",
+            res.lint_warnings
+        );
     }
 
     #[test]

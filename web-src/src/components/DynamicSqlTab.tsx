@@ -114,7 +114,17 @@ export function DynamicSqlTab({
   return (
     <div className="mb-card">
       <div className="mb-row">
-        <select className="mb-select" value={namespace} onChange={(e) => setNamespace(e.target.value)}>
+        <select
+          className="mb-select"
+          value={namespace}
+          onChange={(e) => {
+            setNamespace(e.target.value);
+            // Reset the statement picker: keeping the previous mapper's statement id would
+            // send a stale (namespace, statementId) pair and fail evaluation with "not found".
+            const nextXml = snapshot.xmlMappers.find((x) => x.namespace === e.target.value);
+            setStatementId(nextXml?.statements[0]?.id ?? "");
+          }}
+        >
           {snapshot.xmlMappers.map((x) => (
             <option key={x.namespace} value={x.namespace}>{x.namespace}</option>
           ))}

@@ -321,4 +321,5 @@ html, body, #root {
   background: rgba(247, 84, 100, 0.1);
   color: var(--mb-danger);
   font-size: 12px;
+  white-space: pre-wrap;
 }
