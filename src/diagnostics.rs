@@ -426,7 +426,7 @@ pub fn inspect_project(
             if !rm.type_name.is_empty()
                 && let Some(entity) = model.resolve_entity(&rm.type_name)
             {
-                let entity_fields = model.all_entity_fields(&entity);
+                let (entity_fields, fields_complete) = model.all_entity_fields_with_status(&entity);
                 for entry in &rm.entries {
                     if entry.column_prefix.is_some() {
                         continue;
@@ -434,19 +434,21 @@ pub fn inspect_project(
                     if !entry.property.is_empty()
                         && let Some(pr) = entry.property_range
                         && !entity_fields.is_empty()
-                        && !entity_fields.iter().any(|f| f.name == entry.property)
                     {
-                        items.push(InspectionItem {
-                            path: xml.path.clone(),
-                            line: pr.start.line,
-                            range: pr,
-                            severity: "error".into(),
-                            code: "MB010".into(),
-                            message: format!(
-                                "Property `{}` not found on entity `{}`",
-                                entry.property, entity.simple_name
-                            ),
-                        });
+                        let root_prop = entry.property.split('.').next().unwrap_or(&entry.property);
+                        if !entity_fields.iter().any(|f| f.name == root_prop) && fields_complete {
+                            items.push(InspectionItem {
+                                path: xml.path.clone(),
+                                line: pr.start.line,
+                                range: pr,
+                                severity: "error".into(),
+                                code: "MB010".into(),
+                                message: format!(
+                                    "Property `{}` not found on entity `{}`",
+                                    entry.property, entity.simple_name
+                                ),
+                            });
+                        }
                     }
                 }
                 if let Some(tbl) = model.resolve_table(&entity.table_name) {
@@ -636,12 +638,12 @@ fn check_key_property(
     };
 
     for (idx, seg) in prop_path.iter().enumerate() {
-        let fields = model.all_entity_fields(&cur_entity);
+        let (fields, complete) = model.all_entity_fields_with_status(&cur_entity);
         if fields.is_empty() {
             return true;
         }
         let Some(field) = fields.iter().find(|f| f.name == *seg) else {
-            return false;
+            return !complete;
         };
         if idx + 1 < prop_path.len() {
             let next_ty = unwrap_param_java_type(&field.java_type);
@@ -754,13 +756,16 @@ fn check_param_against_method(
             return None;
         }
         if let Some(entity) = model.resolve_entity(ptype) {
-            let fields = model.all_entity_fields(&entity);
+            let (fields, complete) = model.all_entity_fields_with_status(&entity);
             if let Some(f) = fields.iter().find(|f| f.name == root_name) {
                 if param.property_path.is_empty() {
                     return None;
                 }
                 cur_entity = model.resolve_entity(unwrap_param_java_type(&f.java_type));
                 return validate_property_path(model, cur_entity, root_name, &param.property_path);
+            }
+            if !complete {
+                return None;
             }
         } else if !matches!(
             ptype,
@@ -802,11 +807,14 @@ fn validate_property_path(
         let Some(cur) = cur_opt else {
             return None;
         };
-        let fields = model.all_entity_fields(&cur);
+        let (fields, complete) = model.all_entity_fields_with_status(&cur);
         if fields.is_empty() {
             return None;
         }
         let Some(f) = fields.iter().find(|f| f.name == seg) else {
+            if !complete {
+                return None;
+            }
             return Some(format!(
                 "Property `{}` in `#{{{}.{}}}` not found on entity `{}`",
                 seg,
@@ -830,11 +838,14 @@ fn check_param_against_entity(
     param: &crate::model::ParamRef,
 ) -> Option<String> {
     let root = strip_index_brackets(&param.root_name);
-    let fields = model.all_entity_fields(entity);
+    let (fields, complete) = model.all_entity_fields_with_status(entity);
     if fields.is_empty() {
         return None;
     }
     let Some(f) = fields.iter().find(|f| f.name == root) else {
+        if !complete {
+            return None;
+        }
         return Some(format!(
             "Parameter `{}` does not match any field on parameterType `{}`",
             root, entity.simple_name
@@ -885,12 +896,15 @@ fn validate_ognl_chain(
         let Some(ent) = cur_ent.take() else {
             return None;
         };
-        let fields = model.all_entity_fields(&ent);
+        let (fields, complete) = model.all_entity_fields_with_status(&ent);
         if fields.is_empty() {
             return None;
         }
         let norm = normalize_ognl_segment(seg);
         let Some(field) = fields.iter().find(|f| f.name == norm) else {
+            if !complete {
+                return None;
+            }
             return Some(format!(
                 "Property/getter `{seg}` in OGNL expression `{}` not found on entity `{}`",
                 chain.join("."),

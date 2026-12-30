@@ -1035,7 +1035,7 @@ impl MyBatisProjectModel {
             if key.is_empty() || self.tables_by_name.contains_key(&key) {
                 continue;
             }
-            let all_fields = collect_entity_fields_from_index(
+            let (all_fields, _) = collect_entity_fields_from_index(
                 entity,
                 &self.files,
                 &self.entity_paths_by_fqn,
@@ -1123,12 +1123,34 @@ impl MyBatisProjectModel {
 
     /// Returns all fields of `entity` including inherited fields along `super_class`, deduplicated child-first.
     pub fn all_entity_fields(&mut self, entity: &EntityClass) -> Vec<EntityField> {
+        self.all_entity_fields_with_status(entity).0
+    }
+
+    /// Returns `(fields, complete)` where `complete` is `false` when the entity's inheritance chain
+    /// terminates at an unresolved non-JDK superclass (for example a `BaseEntity` in an external
+    /// dependency JAR or unindexed module) that may define additional inherited fields.
+    pub fn all_entity_fields_with_status(
+        &mut self,
+        entity: &EntityClass,
+    ) -> (Vec<EntityField>, bool) {
         collect_entity_fields_from_index(
             entity,
             &self.files,
             &self.entity_paths_by_fqn,
             &self.entity_paths_by_simple,
         )
+    }
+
+    /// Returns true if `super_name` resolves to an entity currently present in the project index.
+    pub fn has_indexed_super_class(&self, cls: &EntityClass, super_name: &str) -> bool {
+        find_entity_in_index(
+            &self.files,
+            &self.entity_paths_by_fqn,
+            &self.entity_paths_by_simple,
+            cls,
+            super_name,
+        )
+        .is_some()
     }
 
     pub fn resolve_entity(&mut self, name_or_fqn: &str) -> Option<EntityClass> {
@@ -1185,6 +1207,27 @@ impl MyBatisProjectModel {
     }
 }
 
+/// Returns true for known root/framework superclasses that never declare persistent entity fields
+/// (so failing to find their source file in the workspace does not make field checking incomplete).
+pub fn is_fieldless_super_class(super_name: &str) -> bool {
+    let base = super_name
+        .split(['<', '(', '{'])
+        .next()
+        .unwrap_or(super_name)
+        .trim();
+    if base.is_empty() {
+        return true;
+    }
+    let simple = base.rsplit('.').next().unwrap_or(base);
+    matches!(
+        base,
+        "java.lang.Object"
+            | "java.lang.Record"
+            | "kotlin.Any"
+            | "com.baomidou.mybatisplus.extension.activerecord.Model"
+    ) || matches!(simple, "Object" | "Record" | "Any" | "Model")
+}
+
 fn find_entity_in_index<'a>(
     files: &'a BTreeMap<String, FileFacts>,
     paths_by_fqn: &BTreeMap<String, BTreeSet<String>>,
@@ -1192,7 +1235,11 @@ fn find_entity_in_index<'a>(
     cls: &EntityClass,
     super_name: &str,
 ) -> Option<&'a EntityClass> {
-    let clean = super_name.trim();
+    let clean = super_name
+        .split(['<', '(', '{'])
+        .next()
+        .unwrap_or(super_name)
+        .trim();
     if clean.is_empty() {
         return None;
     }
@@ -1203,17 +1250,19 @@ fn find_entity_in_index<'a>(
     {
         return Some(found);
     }
-    let same_pkg = if cls.package.is_empty() {
-        clean.to_string()
-    } else {
-        format!("{}.{}", cls.package, clean)
-    };
-    if let Some(path) = paths_by_fqn.get(&same_pkg).and_then(|s| s.iter().next())
-        && let Some(found) = files
-            .get(path)
-            .and_then(|f| f.entities.iter().find(|e| e.fqn == same_pkg))
-    {
-        return Some(found);
+    if !clean.contains('.') {
+        let same_pkg = if cls.package.is_empty() {
+            clean.to_string()
+        } else {
+            format!("{}.{}", cls.package, clean)
+        };
+        if let Some(path) = paths_by_fqn.get(&same_pkg).and_then(|s| s.iter().next())
+            && let Some(found) = files
+                .get(path)
+                .and_then(|f| f.entities.iter().find(|e| e.fqn == same_pkg))
+        {
+            return Some(found);
+        }
     }
     let simple = clean.rsplit('.').next().unwrap_or(clean);
     let path = paths_by_simple.get(simple)?.iter().next()?;
@@ -1229,11 +1278,12 @@ fn collect_entity_fields_from_index(
     files: &BTreeMap<String, FileFacts>,
     paths_by_fqn: &BTreeMap<String, BTreeSet<String>>,
     paths_by_simple: &BTreeMap<String, BTreeSet<String>>,
-) -> Vec<EntityField> {
+) -> (Vec<EntityField>, bool) {
     let mut out = Vec::new();
     let mut seen_fields = std::collections::HashSet::new();
     let mut visited_classes = std::collections::HashSet::new();
     let mut current: Option<&EntityClass> = Some(root);
+    let mut complete = true;
 
     while let Some(cls) = current {
         if !visited_classes.insert(cls.fqn.clone()) {
@@ -1244,10 +1294,19 @@ fn collect_entity_fields_from_index(
                 out.push(f.clone());
             }
         }
-        current = cls.super_class.as_deref().and_then(|sc| {
-            find_entity_in_index(files, paths_by_fqn, paths_by_simple, cls, sc)
-        });
+        current = match cls.super_class.as_deref() {
+            Some(sc) if !is_fieldless_super_class(sc) => {
+                match find_entity_in_index(files, paths_by_fqn, paths_by_simple, cls, sc) {
+                    Some(parent) => Some(parent),
+                    None => {
+                        complete = false;
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
     }
 
-    out
+    (out, complete)
 }

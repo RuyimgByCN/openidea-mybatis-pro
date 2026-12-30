@@ -436,7 +436,11 @@ fn is_entity_candidate(decl: &TypeDecl, text: &str, imports: &[String]) -> bool 
     if decl.annotations.contains("@TableName")
         || decl.annotations.contains("@Table")
         || decl.annotations.contains("@Entity")
+        || decl.annotations.contains("@MappedSuperclass")
         || decl.annotations.contains("@Data")
+        || decl.annotations.contains("@Getter")
+        || decl.annotations.contains("@Setter")
+        || decl.annotations.contains("@SuperBuilder")
         || decl.annotations.contains("data ")
         || decl.kind == TypeKind::Record
     {
@@ -452,8 +456,12 @@ fn is_entity_candidate(decl: &TypeDecl, text: &str, imports: &[String]) -> bool 
         return true;
     }
     let body = slice_inclusive(text, decl.body_start, decl.body_end);
-    body.contains("@TableId") || body.contains("@TableField") || body.contains("private ")
-        || body.contains("val ") || body.contains("var ")
+    body.contains("@TableId")
+        || body.contains("@TableField")
+        || body.contains("private ")
+        || body.contains("protected ")
+        || body.contains("val ")
+        || body.contains("var ")
 }
 
 fn detect_framework(decl: &TypeDecl, imports: &[String]) -> MyBatisFramework {
@@ -996,7 +1004,7 @@ fn build_entity(
     text: &str,
     idx: &LineIndex,
     package: &str,
-    _imports: &[String],
+    imports: &[String],
     language: &str,
     decl: &TypeDecl,
 ) -> EntityClass {
@@ -1011,13 +1019,7 @@ fn build_entity(
     let table_name = explicit_table
         .clone()
         .unwrap_or_else(|| camel_to_snake(&decl.name));
-    let super_class = decl
-        .extends_clause
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .find(|w| w[0] == "extends")
-        .map(|w| w[1].trim_end_matches(',').to_owned());
+    let super_class = extract_super_class(&decl.extends_clause, language, imports);
 
     let fields = if decl.kind == TypeKind::Record {
         parse_record_fields(text, idx, decl)
@@ -1058,6 +1060,164 @@ fn build_entity(
         is_kotlin_data: decl.annotations.contains("data"),
         comment: class_comment,
     }
+}
+
+fn extract_super_class(
+    extends_clause: &str,
+    language: &str,
+    imports: &[String],
+) -> Option<String> {
+    let trimmed = extends_clause.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Skip optional leading class type parameters `<T extends Foo>` so `extends` inside generic
+    // bounds is never confused with the class's own superclass clause.
+    let mut rest = trimmed;
+    if rest.starts_with('<') {
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = end {
+            rest = rest[e..].trim_start();
+        }
+    }
+
+    if language == "kotlin" {
+        // Find top-level `:` outside primary constructor `(...)` and type parameters `<...>`.
+        let mut paren_depth = 0i32;
+        let mut angle_depth = 0i32;
+        let mut colon_pos = None;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = (paren_depth - 1).max(0),
+                '<' => angle_depth += 1,
+                '>' => angle_depth = (angle_depth - 1).max(0),
+                ':' if paren_depth == 0 && angle_depth == 0 => {
+                    colon_pos = Some(i + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let after_colon = rest.get(colon_pos?..)?.trim();
+        let mut supertypes = Vec::new();
+        let mut start = 0usize;
+        let mut p_depth = 0i32;
+        let mut a_depth = 0i32;
+        for (i, ch) in after_colon.char_indices() {
+            match ch {
+                '(' => p_depth += 1,
+                ')' => p_depth = (p_depth - 1).max(0),
+                '<' => a_depth += 1,
+                '>' => a_depth = (a_depth - 1).max(0),
+                ',' if p_depth == 0 && a_depth == 0 => {
+                    let s = after_colon[start..i].trim();
+                    if !s.is_empty() {
+                        supertypes.push(s);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = after_colon[start..].trim();
+        if !tail.is_empty() {
+            supertypes.push(tail);
+        }
+        // In Kotlin, inheriting from a class invokes its constructor `BaseEntity(...)`; prefer
+        // an entry with `(` over interfaces, then fall back to the first non-marker supertype.
+        let chosen = supertypes
+            .iter()
+            .copied()
+            .find(|s| s.contains('('))
+            .or_else(|| {
+                supertypes.iter().copied().find(|s| {
+                    let base = strip_super_type_name(s);
+                    !matches!(
+                        base.rsplit('.').next().unwrap_or(base),
+                        "Serializable" | "Cloneable" | "Comparable" | "AutoCloseable"
+                    )
+                })
+            })?;
+        return resolve_super_class_name(chosen, imports);
+    }
+
+    // Java: find the `extends` keyword at angle-bracket depth 0.
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut angle_depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                angle_depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = (angle_depth - 1).max(0);
+                i += 1;
+            }
+            _ if angle_depth == 0 && rest[i..].starts_with("extends") => {
+                let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                let after = i + "extends".len();
+                let right_ok = after >= bytes.len() || !is_ident_byte(bytes[after]);
+                if left_ok && right_ok {
+                    let after_kw = rest[after..].trim_start();
+                    let raw = after_kw
+                        .split(|c: char| {
+                            c.is_whitespace() || matches!(c, '<' | '{' | ',' | '(')
+                        })
+                        .next()
+                        .unwrap_or("");
+                    return resolve_super_class_name(raw, imports);
+                }
+                i += 1;
+            }
+            _ => {
+                i += rest[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    None
+}
+
+fn strip_super_type_name(raw: &str) -> &str {
+    raw.split(['<', '(', '{', ','])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+}
+
+fn resolve_super_class_name(raw_name: &str, imports: &[String]) -> Option<String> {
+    let base = strip_super_type_name(raw_name);
+    if base.is_empty() || matches!(base, "implements" | "permits") {
+        return None;
+    }
+    if base.contains('.') {
+        return Some(base.to_owned());
+    }
+    for imp in imports {
+        if let Some(last) = imp.rsplit('.').next()
+            && last == base
+        {
+            return Some(imp.clone());
+        }
+    }
+    Some(base.to_owned())
 }
 
 fn parse_record_fields(text: &str, idx: &LineIndex, decl: &TypeDecl) -> Vec<EntityField> {
@@ -2142,6 +2302,60 @@ public interface RealUserMapper {
         assert_eq!(
             parse_jvm_source("/p/RealUserMapper.java", mybatis_with_wildcard_mapstruct, "java").0.len(),
             1
+        );
+    }
+
+    #[test]
+    fn parses_generic_imported_kotlin_and_protected_base_entity_inheritance() {
+        let base_src = r#"
+package com.example.common.base;
+
+import java.time.LocalDateTime;
+
+public abstract class BaseEntity<ID> {
+    protected ID id;
+    protected Boolean valid;
+    protected LocalDateTime createTime;
+    protected LocalDateTime updateTime;
+}
+"#;
+        let (_, base_entities) = parse_jvm_source("/p/BaseEntity.java", base_src, "java");
+        assert_eq!(base_entities.len(), 1, "abstract base class with protected fields must be indexed");
+        let base_field_names: Vec<&str> = base_entities[0].fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(base_field_names, vec!["id", "valid", "createTime", "updateTime"]);
+
+        let child_src = r#"
+package com.example.transport.entity;
+
+import com.example.common.base.BaseEntity;
+import java.io.Serializable;
+
+public class TransportDriverQuote<T extends Comparable<T>> extends BaseEntity<Long> implements Serializable {
+    private String driverName;
+}
+"#;
+        let (_, child_entities) = parse_jvm_source("/p/TransportDriverQuote.java", child_src, "java");
+        assert_eq!(child_entities.len(), 1);
+        assert_eq!(
+            child_entities[0].super_class.as_deref(),
+            Some("com.example.common.base.BaseEntity")
+        );
+
+        let kotlin_src = r#"
+package com.example.transport.entity
+
+import com.example.common.base.BaseEntity
+import java.io.Serializable
+
+class KtQuote(val driverName: String) : Serializable, BaseEntity<Long>() {
+    var amount: Long = 0
+}
+"#;
+        let (_, kt_entities) = parse_jvm_source("/p/KtQuote.kt", kotlin_src, "kotlin");
+        assert_eq!(kt_entities.len(), 1);
+        assert_eq!(
+            kt_entities[0].super_class.as_deref(),
+            Some("com.example.common.base.BaseEntity")
         );
     }
 }

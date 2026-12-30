@@ -211,6 +211,7 @@ fn classify_navigation_doc(path: &str, lang: &str, text: &str) -> NavDocKind {
             let has_explicit_entity = text.contains("@TableName")
                 || text.contains("@Table")
                 || text.contains("@Entity")
+                || text.contains("@MappedSuperclass")
                 || text.contains("@Alias")
                 || text.contains("@TableId")
                 || text.contains("@TableField")
@@ -221,6 +222,7 @@ fn classify_navigation_doc(path: &str, lang: &str, text: &str) -> NavDocKind {
             let has_model_pojo = !has_explicit_entity
                 && is_likely_entity_path(path)
                 && (text.contains("private ")
+                    || text.contains("protected ")
                     || text.contains("data class ")
                     || text.contains("record "));
             let has_entity = has_explicit_entity || has_model_pojo;
@@ -280,6 +282,9 @@ pub fn prefilter_relevant(language: &str, text: &str) -> bool {
                 || text.contains("@TableName")
                 || text.contains("@Table")
                 || text.contains("@Entity")
+                || text.contains("@MappedSuperclass")
+                || text.contains("@Data")
+                || text.contains("@Getter")
                 || text.contains("@Select")
                 || text.contains("@Insert")
                 || text.contains("@Update")
@@ -287,6 +292,7 @@ pub fn prefilter_relevant(language: &str, text: &str) -> bool {
                 || text.contains("@Param")
                 || text.contains("mybatis")
                 || text.contains("private ")
+                || text.contains("protected ")
                 || text.contains("data class ")
                 || text.contains("record ")
         }
@@ -448,6 +454,7 @@ pub fn hydrate_direct_counterpart(
     enum ProbeKind {
         XmlCandidates(Vec<String>),
         JvmCandidates(Vec<String>),
+        EntityCandidates(Vec<String>),
     }
 
     let probe = {
@@ -475,6 +482,22 @@ pub fn hydrate_direct_counterpart(
             let ns = xml.namespace.clone();
             model.attempted_counterparts.insert(path.to_owned());
             ProbeKind::JvmCandidates(build_jvm_counterpart_candidates(root, path, &ns))
+        } else if let Some(super_cands) = model.files.get(path).and_then(|f| {
+            f.entities.iter().find_map(|ent| {
+                let sc = ent.super_class.as_deref()?;
+                if crate::model::is_fieldless_super_class(sc) || model.has_indexed_super_class(ent, sc) {
+                    return None;
+                }
+                let fqn = if sc.contains('.') || ent.package.is_empty() {
+                    sc.to_owned()
+                } else {
+                    format!("{}.{sc}", ent.package)
+                };
+                Some(build_jvm_counterpart_candidates(root, &ent.path, &fqn))
+            })
+        }) {
+            model.attempted_counterparts.insert(path.to_owned());
+            ProbeKind::EntityCandidates(super_cands)
         } else {
             return;
         }
@@ -500,6 +523,24 @@ pub fn hydrate_direct_counterpart(
                     let lang = detect_language_from_path(&cand);
                     cache.update_file_lazy(root, &cand, lang, &text);
                     if !cache.get_or_init(root).file_mappers(&cand).is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        ProbeKind::EntityCandidates(cands) => {
+            for cand in cands.into_iter().take(3) {
+                if let Ok(text) = project.read_file(&cand)
+                    && text.len() <= MAX_SCAN_FILE_BYTES
+                {
+                    let lang = detect_language_from_path(&cand);
+                    cache.update_file_lazy(root, &cand, lang, &text);
+                    if !cache
+                        .get_or_init(root)
+                        .files
+                        .get(&cand)
+                        .is_none_or(|f| f.entities.is_empty())
+                    {
                         break;
                     }
                 }
@@ -752,21 +793,98 @@ pub fn scan_project(cache: &mut ProjectCache, project: &Project) -> String {
             if idx_s % 10 == 0 {
                 task.report(total as u32, None, Some("Resolving XML references"));
             }
-            if let Ok(found) = project.find_files(&format!("**/{simple}.java"), 4) {
-                for p in found {
-                    if fetched_count >= MAX_TOTAL_SCAN_FILES {
+            let mut loaded_any = false;
+            for ext in ["java", "kt"] {
+                if let Ok(found) = project.find_files(&format!("**/{simple}.{ext}"), 4) {
+                    for p in found {
+                        if fetched_count >= MAX_TOTAL_SCAN_FILES {
+                            break;
+                        }
+                        if paths.contains(&p) || !should_index_path(&p) {
+                            continue;
+                        }
+                        if let Ok(text) = project.read_file(&p)
+                            && text.len() <= MAX_SCAN_FILE_BYTES
+                        {
+                            let lang = detect_language_from_path(&p);
+                            cache.update_file_lazy(&root, &p, lang, &text);
+                            paths.insert(p);
+                            fetched_count += 1;
+                            loaded_any = true;
+                        }
+                    }
+                }
+                if loaded_any {
+                    break;
+                }
+            }
+        }
+
+        // Phase 4b: Transitively resolve entity superclasses (e.g. BaseEntity / BaseModel) so
+        // inherited fields are indexed even when base classes lack `@TableName` and aren't
+        // directly named in any XML `<resultMap>`.
+        let mut attempted_supers: BTreeSet<String> = BTreeSet::new();
+        for _hop in 0..5 {
+            if task.is_cancelled() || budget_yielded || fetched_count >= MAX_TOTAL_SCAN_FILES {
+                break;
+            }
+            let missing_supers: Vec<String> = {
+                let model = cache.get_or_init(&root);
+                let mut wanted: BTreeSet<String> = BTreeSet::new();
+                for f in model.files.values() {
+                    for ent in &f.entities {
+                        if let Some(sc) = ent.super_class.as_deref()
+                            && !crate::model::is_fieldless_super_class(sc)
+                            && !model.has_indexed_super_class(ent, sc)
+                        {
+                            let s = simple_name(
+                                sc.split(['<', '(', '{']).next().unwrap_or(sc).trim(),
+                            );
+                            if !s.is_empty()
+                                && !is_primitive_like_name(s)
+                                && attempted_supers.insert(s.to_owned())
+                            {
+                                wanted.insert(s.to_owned());
+                            }
+                        }
+                    }
+                }
+                wanted.into_iter().take(100).collect()
+            };
+            if missing_supers.is_empty() {
+                break;
+            }
+            for simple in missing_supers {
+                if task.is_cancelled() || fetched_count >= MAX_TOTAL_SCAN_FILES {
+                    break;
+                }
+                if call_budget_low(INDEX_CALL_BUDGET_MARGIN_MS) {
+                    budget_yielded = true;
+                    break;
+                }
+                let mut loaded_any = false;
+                for ext in ["java", "kt"] {
+                    if let Ok(found) = project.find_files(&format!("**/{simple}.{ext}"), 4) {
+                        for p in found {
+                            if fetched_count >= MAX_TOTAL_SCAN_FILES {
+                                break;
+                            }
+                            if paths.contains(&p) || !should_index_path(&p) {
+                                continue;
+                            }
+                            if let Ok(text) = project.read_file(&p)
+                                && text.len() <= MAX_SCAN_FILE_BYTES
+                            {
+                                let lang = detect_language_from_path(&p);
+                                cache.update_file_lazy(&root, &p, lang, &text);
+                                paths.insert(p);
+                                fetched_count += 1;
+                                loaded_any = true;
+                            }
+                        }
+                    }
+                    if loaded_any {
                         break;
-                    }
-                    if paths.contains(&p) || !should_index_path(&p) {
-                        continue;
-                    }
-                    if let Ok(text) = project.read_file(&p)
-                        && text.len() <= MAX_SCAN_FILE_BYTES
-                    {
-                        let lang = detect_language_from_path(&p);
-                        cache.update_file_lazy(&root, &p, lang, &text);
-                        paths.insert(p);
-                        fetched_count += 1;
                     }
                 }
             }

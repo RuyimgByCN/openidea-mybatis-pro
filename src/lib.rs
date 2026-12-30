@@ -8237,4 +8237,111 @@ public interface BillControlLogService extends IService<BillControlLog> {}
             "snippet must carry the statement body, got: {snippet}"
         );
     }
+
+    #[test]
+    fn issue_12_result_map_resolves_generic_protected_and_external_superclass_fields() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+
+        // 1. Multi-level parent hierarchy with protected fields in a different package,
+        //    plus >= 100 dummy files so scan_project must use Phase 4b superclass resolution
+        //    rather than the small-repo fallback.
+        mock.add_file(
+            "/project/src/main/java/com/example/common/AuditBase.java",
+            r#"package com.example.common;
+import java.time.LocalDateTime;
+public abstract class AuditBase {
+    protected LocalDateTime createTime;
+    protected LocalDateTime updateTime;
+}"#,
+        );
+        mock.add_file(
+            "/project/src/main/java/com/example/common/BaseEntity.java",
+            r#"package com.example.common;
+public abstract class BaseEntity<ID> extends AuditBase {
+    protected ID id;
+    protected Boolean valid;
+}"#,
+        );
+        mock.add_file(
+            "/project/src/main/java/com/example/entity/TransportDriverQuote.java",
+            r#"package com.example.entity;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.example.common.BaseEntity;
+@TableName("transport_driver_quote")
+public class TransportDriverQuote extends BaseEntity<Long> {
+    private String driverName;
+}"#,
+        );
+        // External / JAR superclass whose source file does not exist in the workspace.
+        mock.add_file(
+            "/project/src/main/java/com/example/entity/ExternalParentQuote.java",
+            r#"package com.example.entity;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.thirdparty.core.JarBaseEntity;
+@TableName("external_quote")
+public class ExternalParentQuote extends JarBaseEntity<Long> {
+    private String driverName;
+}"#,
+        );
+        for i in 0..105 {
+            mock.add_file(
+                &format!("/project/src/main/resources/mapper/Filler{i}Mapper.xml"),
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.filler.Filler{i}Mapper">
+  <select id="ping" resultType="int">SELECT 1</select>
+</mapper>"#
+                ),
+            );
+        }
+        let xml_path = "/project/src/main/resources/mapper/TransportDriverQuoteMapper.xml";
+        let xml_text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.TransportDriverQuoteMapper">
+  <resultMap id="BaseResultMap" type="com.example.entity.TransportDriverQuote">
+    <id column="id" property="id"/>
+    <result column="driver_name" property="driverName"/>
+    <result column="valid" property="valid"/>
+    <result column="create_time" property="createTime"/>
+    <result column="update_time" property="updateTime"/>
+    <result column="typo_col" property="nonExistentTypo"/>
+  </resultMap>
+  <resultMap id="ExternalResultMap" type="com.example.entity.ExternalParentQuote">
+    <id column="id" property="id"/>
+    <result column="valid" property="valid"/>
+    <result column="create_time" property="createTime"/>
+    <result column="driver_name" property="driverName"/>
+  </resultMap>
+</mapper>"#;
+        mock.add_file(xml_path, xml_text);
+
+        let mut plugin = MyBatisPlugin::default();
+        plugin.activate(&mock.context("ruyimg.mybatis-pro")).unwrap();
+        let inv = mock.invocation();
+        let proj = inv.project().unwrap();
+        scan_project(&mut plugin.cache, &proj);
+
+        let root = proj.root().unwrap();
+        let model = plugin.cache.get_or_init(&root);
+        let diags = crate::diagnostics::inspect_project(model, Some(xml_path));
+        let mb010: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "MB010")
+            .map(|d| d.message.as_str())
+            .collect();
+
+        // Inherited fields from BaseEntity<Long> -> AuditBase (protected) must NOT trigger MB010,
+        // and external JAR superclass fields must NOT false-positive either.
+        assert!(
+            !mb010.iter().any(|m| m.contains("`id`")
+                || m.contains("`valid`")
+                || m.contains("`createTime`")
+                || m.contains("`updateTime`")),
+            "inherited superclass fields must not report MB010: {mb010:?}"
+        );
+        // A real typo on a fully resolved hierarchy MUST still be reported!
+        assert!(
+            mb010.iter().any(|m| m.contains("`nonExistentTypo`")),
+            "real missing property on resolved hierarchy must still trigger MB010: {mb010:?}"
+        );
+    }
 }
